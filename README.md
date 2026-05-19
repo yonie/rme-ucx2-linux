@@ -27,24 +27,39 @@ surface plus 20 inputs and 20 (+4 aux) outputs.
 | Audio capture — 20 channels, float32 LE, 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz | ✅ |
 | Audio playback — 24 channels, float32 LE, same rates | ✅ |
 | Implicit feedback sync | partial |
-| PipeWire integration — stereo sink + stereo source | ✅ |
+| PipeWire integration — stereo sink + stereo source via a userspace daemon | ✅ |
 | Multi-channel PipeWire (24 OUT × 20 IN) | TODO |
-| ALSA SPA plugin (system-wide auto-load) | TODO |
+| SPA plugin so the device shows in GNOME Sound Settings as a unified Device | WIP — see `spa-plugin-wip` branch |
 | Mixer matrix / EQ / dynamics control GUI | TODO |
 | Sample-rate auto-follow | TODO |
 
 ## What works today
 
-Plug in the UCX II in **non-CC mode** (default), run:
+> [!IMPORTANT]
+> This is a **proof-of-concept**, not an installed driver. The UCX II in
+> non-CC mode has no kernel driver bound; no audio app sees it by default.
+> Audio works *while you have `tools/ff-pw/ff-pw` running in a terminal*
+> — it's a userspace daemon you launch on demand. Quit it, the device
+> disappears from apps. Auto-start at login is a one-liner you can add
+> yourself (see [Auto-start at login](#auto-start-at-login) below) but is
+> intentionally not done for you.
+
+With `ff-pw` running, the device appears in `pavucontrol`, `qpwgraph`,
+`wpctl status`, and every audio app's device picker as a stereo PipeWire
+sink (Analog 1+2 main monitors) and a stereo source (Mic/Line 1+2). Apps
+using PulseAudio, ALSA, JACK, or PipeWire all reach it through
+PipeWire's bridges.
+
+It does **not** appear in GNOME's Sound Settings panel — see the [FAQ
+below](#why-doesnt-it-show-up-in-gnome-sound-settings) for why.
+
+Typical usage:
 
 ```sh
-./tools/ff-pw/ff-pw &
+./tools/ff-pw/ff-pw    # daemon-style; leave running in a terminal or under tmux
+# now open pavucontrol or your DAW — RME Fireface UCX II is in the device list
+# Ctrl-C to stop
 ```
-
-…and the device appears in `pavucontrol`, `qpwgraph`, `wpctl status`,
-etc. as a stereo PipeWire sink (Analog 1+2 main monitors) and a stereo
-source (Mic/Line 1+2). Apps using PulseAudio, ALSA, JACK, or PipeWire
-all see it through PipeWire's bridges.
 
 Additional tools:
 
@@ -57,6 +72,79 @@ Additional tools:
 | `tools/ff-duplex` | Simultaneous capture + playback under a single interface claim |
 | `tools/ff-meters` | Print level-meter stream values from EP 0x85 |
 | `tools/ff-pw` | PipeWire client bridging the UCX II to system audio |
+
+## Auto-start at login
+
+If you'd rather not launch `ff-pw` from a terminal each session, drop one
+of these into your home dir.
+
+**Simplest — desktop autostart entry** (works in GNOME, KDE, Xfce, ...):
+
+```sh
+mkdir -p ~/.config/autostart
+cat > ~/.config/autostart/rme-ucx2.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=RME Fireface UCX II (ff-pw)
+Exec=$HOME/rme/tools/ff-pw/ff-pw
+X-GNOME-Autostart-enabled=true
+Terminal=false
+EOF
+```
+
+**Cleaner — user systemd service** (restarts on crash, journal-logged):
+
+```sh
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/ff-pw.service <<EOF
+[Unit]
+Description=RME Fireface UCX II PipeWire bridge
+After=pipewire.service
+[Service]
+ExecStart=$HOME/rme/tools/ff-pw/ff-pw
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now ff-pw.service
+```
+
+Either approach is entirely under `$HOME`, no `sudo`, nothing system-wide.
+Stop with `pkill ff-pw` (autostart entry) or `systemctl --user stop ff-pw`
+(service).
+
+## FAQ
+
+### Why doesn't it show up in GNOME Sound Settings?
+
+PipeWire (the system audio router) splits hardware into three concepts:
+
+- **Device** — a physical-ish unit (a soundcard, a Bluetooth headset).
+  GNOME's strict Settings panel only enumerates *Devices*, so users see
+  "My USB Interface" as one entry rather than nine separate audio
+  routes.
+- **Node** — an audio endpoint with channels (a sink or a source).
+- **Stream** — an app's individual playback/capture session attached
+  to a node.
+
+`tools/ff-pw` registers as **Nodes** via the `pw_stream` client API —
+which is enough for pavucontrol, qpwgraph, wpctl, REAPER, Ardour,
+Audacity, mpv, OBS, Firefox, and every other audio app's device picker
+to see it. But it's not enough for GNOME's Settings panel, which only
+shows Nodes that hang off a Device object.
+
+Getting the Device entry requires writing a **SPA plugin** (a `.so`
+loaded directly by PipeWire), which is a deeper integration than a
+userspace client. The skeleton for that lives on the `spa-plugin-wip`
+branch — it loads, registers a Device + two child Nodes (visible in
+`wpctl status`), and confirms the path works, but doesn't yet wire
+audio through. Finishing it is the planned next milestone.
+
+In short: **while `ff-pw` is running, every audio app sees and can use
+the UCX II.** The GNOME settings panel is the cosmetic difference, and
+it's a known follow-up.
 
 ## Installation
 
