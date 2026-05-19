@@ -10,7 +10,18 @@ surface.
 
 ## Status
 
-Stage 0 — bootstrap. Nothing yet streams audio.
+Stages 0–5 done. Confirmed working on hardware 2026-05-19:
+
+- `tools/ff-info` — descriptor enumeration
+- `tools/ff-ctl` — control plane (register I/O, dim, samplerate, clock,
+  status, raw, meter)
+- `tools/ff-capture` — 20-channel 48 kHz float32 WAV recording from all
+  device inputs
+- `tools/ff-play` — analog playback (tone or any file via gstreamer);
+  audible on the user's monitors
+- `tools/ff-duplex` — simultaneous IN + OUT under one interface claim
+
+Stage 6 (PipeWire SPA plugin) pending.
 
 ## Build
 
