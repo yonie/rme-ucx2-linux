@@ -54,6 +54,7 @@ static int g_implicit_fb     = 0;   /* off by default; -F enables */
 /*   --fmt 20x4   : 4-byte header + 20 channels × N samples × 4 = up to 564   */
 static int g_out_channels = 24;
 static int g_out_hdr      = 12;
+static int g_trailing_hdr = 0;  /* if 1, put 12-byte block at END of packet */
 #define OUT_CHANNELS      g_out_channels
 #define OUT_HDR           g_out_hdr
 #define OUT_FRAME_BYTES   (OUT_CHANNELS * 4)
@@ -187,17 +188,20 @@ fill_out_transfer(struct libusb_transfer *t)
 		int n_frames = choose_out_frames();
 		int pkt_bytes = OUT_HDR + n_frames * OUT_FRAME_BYTES;
 
-		/* Per-packet buffer at the running offset. */
 		unsigned char *pkt = buf + total_buf_off;
 		memset(pkt, 0, pkt_bytes);
 
-		/* 12-byte header: 4-byte counter then 8 zero. */
+		/* Header position: bytes [0..OUT_HDR) for leading (default), or
+		 * bytes [pkt_bytes-OUT_HDR..pkt_bytes) for trailing. */
+		int hdr_off = g_trailing_hdr ? (pkt_bytes - OUT_HDR) : 0;
 		uint32_t id = src.unk_id;
-		pkt[0] = (uint8_t)id; pkt[1] = (uint8_t)(id >> 8);
-		pkt[2] = (uint8_t)(id >> 16); pkt[3] = (uint8_t)(id >> 24);
+		pkt[hdr_off + 0] = (uint8_t)id;
+		pkt[hdr_off + 1] = (uint8_t)(id >> 8);
+		pkt[hdr_off + 2] = (uint8_t)(id >> 16);
+		pkt[hdr_off + 3] = (uint8_t)(id >> 24);
 		src.unk_id += n_frames;
 
-		float *audio = (float *)(pkt + OUT_HDR);
+		float *audio = (float *)(pkt + (g_trailing_hdr ? 0 : OUT_HDR));
 		if (src.tone_mode) {
 			for (int s = 0; s < n_frames; s++) {
 				float v = src.amp * sinf((float)src.phase);
@@ -363,6 +367,7 @@ int main(int argc, char *argv[])
 			else if (!strcmp(fmt, "20x4"))  { g_out_channels = 20; g_out_hdr = 4; }
 			else fprintf(stderr, "unknown --fmt %s; use 24x12 or 20x4\n", fmt);
 		}
+		else if (!strcmp(argv[ai], "--trailing-hdr")) g_trailing_hdr = 1;
 		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
