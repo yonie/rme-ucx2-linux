@@ -6,6 +6,9 @@
 /tools/ff-ctl/ff-ctl
 /tools/ff-capture/ff-capture
 /tools/ff-play/ff-play
+/tools/ff-duplex/ff-duplex
+/tools/ff-meters/ff-meters
+/tools/ff-pw/ff-pw
 /vendor/kext/
 /vendor/macos-drivers/
 /captures/*.log
