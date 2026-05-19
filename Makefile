@@ -12,7 +12,10 @@ COMMON_OBJ := $(COMMON_SRC:.c=.o)
 FF_INFO    := tools/ff-info/ff-info
 FF_INFO_OBJ := tools/ff-info/main.o $(COMMON_OBJ)
 
-BINS := $(FF_INFO)
+FF_CTL     := tools/ff-ctl/ff-ctl
+FF_CTL_OBJ := tools/ff-ctl/main.o $(COMMON_OBJ)
+
+BINS := $(FF_INFO) $(FF_CTL)
 
 .PHONY: all clean check-deps run-info
 
@@ -25,6 +28,9 @@ check-deps:
 		exit 1; }
 
 $(FF_INFO): $(FF_INFO_OBJ)
+	$(CC) $^ -o $@ $(LDLIBS)
+
+$(FF_CTL): $(FF_CTL_OBJ)
 	$(CC) $^ -o $@ $(LDLIBS)
 
 %.o: %.c tools/common/ff-usb.h
