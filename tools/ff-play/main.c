@@ -42,8 +42,12 @@
 #define EP_AUDIO_OUT    0x0e
 #define EP_AUDIO_IN     0x8f
 
-#define NUM_TRANSFERS    8
-#define PACKETS_PER_XFER 8
+/* Default sizes — overridable via -b which sets PACKETS_PER_XFER. */
+static int g_num_transfers   = 8;
+static int g_packets_per_xfer = 8;
+static int g_implicit_fb     = 0;   /* off by default; -F enables */
+#define NUM_TRANSFERS    g_num_transfers
+#define PACKETS_PER_XFER g_packets_per_xfer
 
 /* OUT packet shape — 588-byte max */
 #define OUT_CHANNELS     24
@@ -97,11 +101,14 @@ static atomic_int  running;
 static int
 choose_out_frames(void)
 {
+	if (!g_implicit_fb)
+		return OUT_NOMINAL_FRAMES;
 	long in_n  = atomic_load(&in_total_samples);
 	long out_n = atomic_load(&out_total_samples);
-	long diff  = out_n - in_n;   /* >0: we've sent more than IN has produced */
-	/* IN and OUT start at slightly different times; allow a small lead. */
-	if (diff > 3) return 5;
+	long diff  = out_n - in_n;
+	/* Wider threshold so we don't oscillate (each change is a sub-sample
+	 * timing perturbation; too many of them sound like coloration). */
+	if (diff > 48) return 5;
 	return OUT_NOMINAL_FRAMES;
 }
 
@@ -265,7 +272,9 @@ usage(void)
 	      "  -f HZ       tone frequency (default 1000)\n"
 	      "  -t SECS     duration for tone mode (default 5; ignored with -i)\n"
 	      "  -r RATE     target sample rate (default 48000)\n"
-	      "  -l LAYOUT   block | standard (default standard)\n",
+	      "  -l LAYOUT   block | standard (default standard)\n"
+	      "  -b N        packets per iso transfer (default 8; 32→~32ms buffer)\n"
+	      "  -F          enable implicit feedback (default off — fixed 6/microframe)\n",
 	      stderr);
 }
 
@@ -291,9 +300,13 @@ int main(int argc, char *argv[])
 			const char *L = argv[++ai];
 			layout = (!strcmp(L, "standard") || !strcmp(L, "std")) ? 1 : 0;
 		}
+		else if (!strcmp(argv[ai], "-b") && ai + 1 < argc) g_packets_per_xfer = atoi(argv[++ai]);
+		else if (!strcmp(argv[ai], "-F")) g_implicit_fb = 1;
 		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
+	if (g_packets_per_xfer < 1) g_packets_per_xfer = 8;
+	if (g_packets_per_xfer > 256) g_packets_per_xfer = 256;
 
 	src.tone_mode = (infile == NULL);
 	src.channel = channel;
@@ -360,8 +373,10 @@ int main(int argc, char *argv[])
 	signal(SIGTERM, on_sig);
 
 	/* Allocate IN and OUT transfer rings. */
-	struct libusb_transfer *out_x[NUM_TRANSFERS] = {0};
-	struct libusb_transfer *in_x[NUM_TRANSFERS]  = {0};
+	struct libusb_transfer *out_x[NUM_TRANSFERS];
+	struct libusb_transfer *in_x[NUM_TRANSFERS];
+	memset(out_x, 0, sizeof out_x);
+	memset(in_x, 0, sizeof in_x);
 	for (int i = 0; i < NUM_TRANSFERS; i++) {
 		out_x[i] = libusb_alloc_transfer(PACKETS_PER_XFER);
 		unsigned char *ob = malloc(PACKETS_PER_XFER * OUT_MAX_PKT);
