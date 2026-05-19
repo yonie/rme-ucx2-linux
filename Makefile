@@ -24,7 +24,10 @@ FF_PLAY_OBJ := tools/ff-play/main.o $(COMMON_OBJ)
 FF_DUPLEX     := tools/ff-duplex/ff-duplex
 FF_DUPLEX_OBJ := tools/ff-duplex/main.o $(COMMON_OBJ)
 
-BINS := $(FF_INFO) $(FF_CTL) $(FF_CAPTURE) $(FF_PLAY) $(FF_DUPLEX)
+FF_METERS     := tools/ff-meters/ff-meters
+FF_METERS_OBJ := tools/ff-meters/main.o $(COMMON_OBJ)
+
+BINS := $(FF_INFO) $(FF_CTL) $(FF_CAPTURE) $(FF_PLAY) $(FF_DUPLEX) $(FF_METERS)
 
 .PHONY: all clean check-deps run-info
 
@@ -49,6 +52,9 @@ $(FF_PLAY): $(FF_PLAY_OBJ)
 	$(CC) $^ -o $@ $(LDLIBS) -lm
 
 $(FF_DUPLEX): $(FF_DUPLEX_OBJ)
+	$(CC) $^ -o $@ $(LDLIBS) -lm
+
+$(FF_METERS): $(FF_METERS_OBJ)
 	$(CC) $^ -o $@ $(LDLIBS) -lm
 
 %.o: %.c tools/common/ff-usb.h

@@ -69,9 +69,8 @@ struct source {
 	/* shared */
 	float amp;
 	float sample_rate;
-	/* Per-microframe counter (RME UC-style: starts at 0x16, increments by
-	 * the number of sample frames in each microframe sent). */
 	uint32_t unk_id;
+	int   layout;           /* 0 = block (default), 1 = standard */
 };
 
 static struct source src;
@@ -150,19 +149,30 @@ fill_transfer(unsigned char *buf)
 		memset(audio, 0, FRAMES_PER_PACKET * BYTES_PER_FRAME);
 
 		if (src.tone_mode) {
-			float *cb = audio + src.channel * FRAMES_PER_PACKET;
 			for (int s = 0; s < FRAMES_PER_PACKET; s++) {
-				cb[s] = src.amp * sinf((float)src.phase);
+				float v = src.amp * sinf((float)src.phase);
+				/* block layout: audio[ch*FRAMES + s]
+				 * standard layout: audio[s*OUT_CHANNELS + ch] */
+				int idx = src.layout == 1
+				          ? s * OUT_CHANNELS + src.channel
+				          : src.channel * FRAMES_PER_PACKET + s;
+				audio[idx] = v;
 				src.phase += dphase;
 				if (src.phase > 2.0 * M_PI) src.phase -= 2.0 * M_PI;
 			}
 		} else {
-			float *ch0 = audio + 0 * FRAMES_PER_PACKET;
-			float *ch1 = audio + 1 * FRAMES_PER_PACKET;
 			for (int s = 0; s < FRAMES_PER_PACKET; s++) {
 				if (src.music_cursor < src.music_frames) {
-					ch0[s] = src.amp * src.music[src.music_cursor * 2 + 0];
-					ch1[s] = src.amp * src.music[src.music_cursor * 2 + 1];
+					float vL = src.amp * src.music[src.music_cursor * 2 + 0];
+					float vR = src.amp * src.music[src.music_cursor * 2 + 1];
+					int idx_l = src.layout == 1
+					            ? s * OUT_CHANNELS + 0
+					            : 0 * FRAMES_PER_PACKET + s;
+					int idx_r = src.layout == 1
+					            ? s * OUT_CHANNELS + 1
+					            : 1 * FRAMES_PER_PACKET + s;
+					audio[idx_l] = vL;
+					audio[idx_r] = vR;
 					src.music_cursor++;
 				} else {
 					if (atomic_load(&running))
@@ -208,6 +218,7 @@ int main(int argc, char *argv[])
 	float dbfs       = -10.0f;
 	float freq       = 1000.0f;
 	int   rate       = 48000;
+	int   layout     = 0;
 	const char *infile = NULL;
 
 	int ai = 1;
@@ -218,6 +229,10 @@ int main(int argc, char *argv[])
 		else if (!strcmp(argv[ai], "-f") && ai + 1 < argc) freq    = atof(argv[++ai]);
 		else if (!strcmp(argv[ai], "-t") && ai + 1 < argc) secs    = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-r") && ai + 1 < argc) rate    = atoi(argv[++ai]);
+		else if (!strcmp(argv[ai], "-l") && ai + 1 < argc) {
+			const char *L = argv[++ai];
+			layout = (!strcmp(L, "standard") || !strcmp(L, "std")) ? 1 : 0;
+		}
 		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
@@ -232,7 +247,8 @@ int main(int argc, char *argv[])
 	src.amp          = powf(10.0f, dbfs / 20.0f);
 	src.sample_rate  = (float)rate;
 	src.phase        = 0.0;
-	src.unk_id       = 0x16;       /* RME UC convention; matches agfline's reverse-engineered value. */
+	src.unk_id       = 0x16;
+	src.layout       = layout;
 
 	if (infile) {
 		src.music_frames = load_music(infile, rate, &src.music);
