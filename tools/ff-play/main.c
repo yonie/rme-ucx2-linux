@@ -149,37 +149,20 @@ fill_transfer(unsigned char *buf)
 		float *audio = (float *)(pkt + HDR_BYTES);
 		memset(audio, 0, FRAMES_PER_PACKET * BYTES_PER_FRAME);
 
-		/* Hypothesis: device expects 32-bit signed int audio, not float32 LE.
-		 * The user reports distorted/hipassed/clipping playback when we
-		 * send float — exactly the symptoms of float-as-int misread (small
-		 * float deltas → huge int swings via IEEE 754 exponent).
-		 *
-		 * Convert each float sample to int32 with full-scale clamp. The
-		 * iso buffer is uint8_t but we treat aliased uint32_t slots as
-		 * int32 LE. */
-		uint32_t *audio_i32 = (uint32_t *)audio;
 		if (src.tone_mode) {
-			uint32_t *cb = audio_i32 + src.channel * FRAMES_PER_PACKET;
+			float *cb = audio + src.channel * FRAMES_PER_PACKET;
 			for (int s = 0; s < FRAMES_PER_PACKET; s++) {
-				float v = src.amp * sinf((float)src.phase);
-				if (v > 1.0f) v = 1.0f;
-				if (v < -1.0f) v = -1.0f;
-				int32_t iv = (int32_t)(v * 2147483647.0f);
-				cb[s] = (uint32_t)iv;
+				cb[s] = src.amp * sinf((float)src.phase);
 				src.phase += dphase;
 				if (src.phase > 2.0 * M_PI) src.phase -= 2.0 * M_PI;
 			}
 		} else {
-			uint32_t *ch0 = audio_i32 + 0 * FRAMES_PER_PACKET;
-			uint32_t *ch1 = audio_i32 + 1 * FRAMES_PER_PACKET;
+			float *ch0 = audio + 0 * FRAMES_PER_PACKET;
+			float *ch1 = audio + 1 * FRAMES_PER_PACKET;
 			for (int s = 0; s < FRAMES_PER_PACKET; s++) {
 				if (src.music_cursor < src.music_frames) {
-					float vL = src.amp * src.music[src.music_cursor * 2 + 0];
-					float vR = src.amp * src.music[src.music_cursor * 2 + 1];
-					if (vL > 1.0f) vL = 1.0f; if (vL < -1.0f) vL = -1.0f;
-					if (vR > 1.0f) vR = 1.0f; if (vR < -1.0f) vR = -1.0f;
-					ch0[s] = (uint32_t)(int32_t)(vL * 2147483647.0f);
-					ch1[s] = (uint32_t)(int32_t)(vR * 2147483647.0f);
+					ch0[s] = src.amp * src.music[src.music_cursor * 2 + 0];
+					ch1[s] = src.amp * src.music[src.music_cursor * 2 + 1];
 					src.music_cursor++;
 				} else {
 					if (atomic_load(&running))
