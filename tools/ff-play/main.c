@@ -80,13 +80,11 @@ static atomic_long packets_sent;
 static atomic_long packets_error;
 static atomic_int  running;
 
-/* Decode a file with gstreamer to float32 stereo @ 48 kHz into a
- * dynamically grown buffer. Returns number of stereo frames. */
+/* Decode a file with gstreamer to float32 stereo at the requested rate. */
 static size_t
-load_music(const char *path, float **out_buf)
+load_music(const char *path, int rate, float **out_buf)
 {
 	char cmd[2048];
-	/* Use single-quote escaping by replacing ' with '\'' inside the path. */
 	char esc[1024]; size_t e = 0;
 	for (size_t i = 0; path[i] && e + 4 < sizeof esc; i++) {
 		if (path[i] == '\'') { esc[e++]='\''; esc[e++]='\\'; esc[e++]='\''; esc[e++]='\''; }
@@ -99,15 +97,15 @@ load_music(const char *path, float **out_buf)
 		"! decodebin "
 		"! audioconvert "
 		"! audioresample "
-		"! 'audio/x-raw,format=F32LE,channels=2,rate=48000' "
+		"! 'audio/x-raw,format=F32LE,channels=2,rate=%d' "
 		"! fdsink fd=1 2>/dev/null",
-		esc);
+		esc, rate);
 
-	fprintf(stderr, "decoding via gstreamer: %s\n", path);
+	fprintf(stderr, "decoding via gstreamer at %d Hz: %s\n", rate, path);
 	FILE *p = popen(cmd, "r");
 	if (!p) { perror("popen gstreamer"); return 0; }
 
-	size_t cap = 48000 * 2 * 30;          /* 30 s of stereo float32 to start */
+	size_t cap = (size_t)rate * 2 * 30;
 	size_t n = 0;
 	float *buf = malloc(cap * sizeof(float));
 	if (!buf) { pclose(p); return 0; }
@@ -126,8 +124,8 @@ load_music(const char *path, float **out_buf)
 	if (rc != 0) fprintf(stderr, "warning: gst-launch-1.0 exited %d\n", rc);
 
 	size_t frames = n / 2;       /* stereo */
-	fprintf(stderr, "loaded %zu stereo frames (%.2f s of audio)\n",
-	        frames, frames / 48000.0);
+	fprintf(stderr, "loaded %zu stereo frames (%.2f s of audio at %d Hz)\n",
+	        frames, (double)frames / rate, rate);
 	*out_buf = buf;
 	return frames;
 }
@@ -201,7 +199,9 @@ usage(void)
 	      "  -d DBFS     attenuation in dBFS (default -10)\n"
 	      "  -c CH       channel for tone mode (default 0 = Analog 1)\n"
 	      "  -f HZ       tone frequency (default 1000)\n"
-	      "  -t SECS     duration for tone mode (default 5; ignored with -i)\n",
+	      "  -t SECS     duration for tone mode (default 5; ignored with -i)\n"
+	      "  -r RATE     target device sample rate; gstreamer resamples to this\n"
+	      "              and we send accordingly (default 48000)\n",
 	      stderr);
 }
 
@@ -211,6 +211,7 @@ int main(int argc, char *argv[])
 	int   channel    = 0;
 	float dbfs       = -10.0f;
 	float freq       = 1000.0f;
+	int   rate       = 48000;
 	const char *infile = NULL;
 
 	int ai = 1;
@@ -220,6 +221,7 @@ int main(int argc, char *argv[])
 		else if (!strcmp(argv[ai], "-d") && ai + 1 < argc) dbfs    = atof(argv[++ai]);
 		else if (!strcmp(argv[ai], "-f") && ai + 1 < argc) freq    = atof(argv[++ai]);
 		else if (!strcmp(argv[ai], "-t") && ai + 1 < argc) secs    = atoi(argv[++ai]);
+		else if (!strcmp(argv[ai], "-r") && ai + 1 < argc) rate    = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
@@ -232,17 +234,17 @@ int main(int argc, char *argv[])
 	src.channel      = channel;
 	src.freq_hz      = freq;
 	src.amp          = powf(10.0f, dbfs / 20.0f);
-	src.sample_rate  = 48000.0f;
+	src.sample_rate  = (float)rate;
 	src.phase        = 0.0;
 	src.unk_id       = 0x16;       /* RME UC convention; matches agfline's reverse-engineered value. */
 
 	if (infile) {
-		src.music_frames = load_music(infile, &src.music);
+		src.music_frames = load_music(infile, rate, &src.music);
 		if (src.music_frames == 0) {
 			fprintf(stderr, "failed to decode %s\n", infile);
 			return 1;
 		}
-		secs = (int)(src.music_frames / 48000) + 2;
+		secs = (int)(src.music_frames / rate) + 2;
 	}
 
 	atomic_init(&packets_sent, 0);
@@ -293,14 +295,20 @@ int main(int argc, char *argv[])
 	CT(0x40, 0x10, 0x0800, 0xb800);   /* SPDIF init */
 	CT(0x40, 0x20, 0x0001, 0x0000);   /* global enable */
 
-	/* hwSetSampleRate(48000) per UC formula. xRate(48000)=48000 (passthrough).
-	 * 48000 ∈ "else" branch → flag=0x2, p2_wValue=0x20.
-	 * productId 0x3f82 → p2_wIndex=0x30.
-	 * p1_wIwV = 0x5f5e10000000 / 48000 (integer division). */
-	uint64_t p1 = 0x5f5e10000000ULL / 48000ULL;
+	/* hwSetSampleRate per UC formula. xRate is passthrough.
+	 * Branch by rate: 32k/64k → flag=0 p2_wValue=0; 44.1k/88.2k/176.4k →
+	 * flag=1 p2_wValue=0x10/0x10/0x10; 48k/96k/192k → flag=2 p2_wValue=0x20.
+	 * productId 0x3f82 → p2_wIndex=0x30 (per UC product-id branch math).
+	 * p1_wIwV = 0x5f5e10000000 / rate (integer division). */
+	uint64_t p1 = 0x5f5e10000000ULL / (uint64_t)rate;
 	uint16_t flag = 0x2;
 	uint16_t p2_wValue = 0x20;
 	uint16_t p2_wIndex = 0x30;
+	if (rate == 44100 || rate == 88200 || rate == 176400) {
+		flag = 1; p2_wValue = 0x10;
+	} else if (rate == 32000 || rate == 64000 || rate == 128000) {
+		flag = 0; p2_wValue = 0;
+	}
 	uint16_t sr_wValue = (uint16_t)((p1 & 0xffffffff) >> 16);
 	uint16_t sr_wIndex = (uint16_t)((p1 & 0xff00) | flag);
 	fprintf(stderr, "set sample rate 48000 -> p1=0x%08llx wValue=0x%04x wIndex=0x%04x\n",
