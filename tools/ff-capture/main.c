@@ -48,6 +48,7 @@
  * phase lock with USB SoF (implicit feedback). */
 #define IN_CHANNELS    20
 #define HDR_BYTES      4
+/* one "frame" = one sample across all channels, 4 bytes per channel */
 #define BYTES_PER_FRAME (IN_CHANNELS * 4)
 
 struct capture {
@@ -83,8 +84,19 @@ iso_cb(struct libusb_transfer *t)
 			/* Validate packet shape: must be 4 + N*80 with N in {0,5,6,7}. */
 			if (len >= HDR_BYTES && ((len - HDR_BYTES) % BYTES_PER_FRAME) == 0) {
 				int n_frames = (len - HDR_BYTES) / BYTES_PER_FRAME;
-				if (n_frames > 0 && cap.out)
-					fwrite(data + HDR_BYTES, BYTES_PER_FRAME, n_frames, cap.out);
+				if (n_frames > 0 && cap.out) {
+					/* Iso payload is block-interleaved: per microframe,
+					 * ch0 s0..s(N-1), ch1 s0..s(N-1), ..., ch19 s0..s(N-1).
+					 * Transpose to standard interleaving before writing
+					 * to WAV. */
+					float *src = (float *)(data + HDR_BYTES);
+					float tmp[IN_CHANNELS];
+					for (int f = 0; f < n_frames; f++) {
+						for (int c = 0; c < IN_CHANNELS; c++)
+							tmp[c] = src[c * n_frames + f];
+						fwrite(tmp, 4, IN_CHANNELS, cap.out);
+					}
+				}
 				atomic_fetch_add(&cap.audio_frames, n_frames);
 			} else if (len > 0) {
 				atomic_fetch_add(&cap.bad_size, 1);
