@@ -1,0 +1,7 @@
+# RME Fireface UCX II in non-CC (vendor-specific) mode.
+# TAG+="uaccess" causes systemd-logind to add an ACL granting the currently
+# logged-in user read/write access to the device node, so libusb can open
+# without root. (Fedora has no "plugdev" group, so we don't use GROUP=.)
+# The kernel still binds snd-usbmidi-lib to interface 2 (USB MIDI class) —
+# that's fine and desired.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a39", ATTR{idProduct}=="3f82", MODE="0660", TAG+="uaccess"

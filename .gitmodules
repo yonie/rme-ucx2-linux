@@ -1,0 +1,6 @@
+[submodule "vendor/RME-Fireface-UC-Drivers"]
+	path = vendor/RME-Fireface-UC-Drivers
+	url = https://github.com/agfline/RME-Fireface-UC-Drivers
+[submodule "vendor/oscmix"]
+	path = vendor/oscmix
+	url = https://github.com/michaelforney/oscmix

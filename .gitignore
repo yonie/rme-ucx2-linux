@@ -1,0 +1,14 @@
+*.o
+*.so
+*.a
+*.d
+/tools/ff-info/ff-info
+/tools/ff-ctl/ff-ctl
+/tools/ff-capture/ff-capture
+/tools/ff-play/ff-play
+/vendor/kext/
+/captures/*.log
+!/captures/README.md
+/build/
+.cache/
+compile_commands.json

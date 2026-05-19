@@ -1,0 +1,38 @@
+# Top-level Makefile for the rme project.
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+PKG       := libusb-1.0
+CFLAGS    ?= -O2 -g
+CFLAGS    += -Wall -Wextra -Wshadow -std=c11 -Itools/common $(shell pkg-config --cflags $(PKG))
+LDLIBS    += $(shell pkg-config --libs $(PKG))
+
+COMMON_SRC := tools/common/ff-usb.c
+COMMON_OBJ := $(COMMON_SRC:.c=.o)
+
+FF_INFO    := tools/ff-info/ff-info
+FF_INFO_OBJ := tools/ff-info/main.o $(COMMON_OBJ)
+
+BINS := $(FF_INFO)
+
+.PHONY: all clean check-deps run-info
+
+all: check-deps $(BINS)
+
+check-deps:
+	@pkg-config --exists $(PKG) || { \
+		echo "ERROR: $(PKG) not found. Install with:"; \
+		echo "  sudo dnf install libusb1-devel pkgconf-pkg-config"; \
+		exit 1; }
+
+$(FF_INFO): $(FF_INFO_OBJ)
+	$(CC) $^ -o $@ $(LDLIBS)
+
+%.o: %.c tools/common/ff-usb.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+run-info: $(FF_INFO)
+	./$(FF_INFO)
+
+clean:
+	find tools -name '*.o' -delete
+	rm -f $(BINS)

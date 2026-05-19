@@ -1,0 +1,50 @@
+device  : RME Fireface UCX II (24265371)
+serial  : 2A179DD653B6208
+bcd_dev : 0x0001
+bus/port: 3/2
+
+active config 1  interfaces=6  power=100mA
+    IF 0 alt 0  class=0xff sub=0x00  (vendor-specific)  endpoints=2
+      EP 0x0e  OUT  iso        maxpkt=0     bInterval=1
+      EP 0x8f  IN   iso        maxpkt=0     bInterval=1
+    IF 0 alt 1  class=0xff sub=0x00  (vendor-specific)  endpoints=2
+      EP 0x0e  OUT  iso        maxpkt=588   bInterval=1
+      EP 0x8f  IN   iso        maxpkt=564   bInterval=1
+    IF 0 alt 2  class=0xff sub=0x00  (vendor-specific)  endpoints=2
+      EP 0x0e  OUT  iso        maxpkt=884   bInterval=1
+      EP 0x8f  IN   iso        maxpkt=836   bInterval=1
+    IF 0 alt 3  class=0xff sub=0x00  (vendor-specific)  endpoints=2
+      EP 0x0e  OUT  iso        maxpkt=2800  bInterval=1
+      EP 0x8f  IN   iso        maxpkt=2752  bInterval=1
+    IF 1 alt 0  class=0xff sub=0x00  (vendor-specific)  endpoints=3
+      EP 0x0c  OUT  bulk       maxpkt=512   bInterval=0
+      EP 0x8d  IN   bulk       maxpkt=512   bInterval=0
+      EP 0x85  IN   bulk       maxpkt=512   bInterval=0
+    IF 2 alt 0  class=0x01 sub=0x03  (USB-MIDI)  endpoints=2
+      EP 0x07  OUT  bulk       maxpkt=512   bInterval=0
+      EP 0x86  IN   bulk       maxpkt=512   bInterval=0
+    IF 3 alt 0  class=0xff sub=0x00  (vendor-specific)  endpoints=2
+      EP 0x88  IN   bulk       maxpkt=512   bInterval=0
+      EP 0x09  OUT  bulk       maxpkt=512   bInterval=0
+    IF 4 alt 0  class=0xff sub=0x00  (vendor-specific)  endpoints=1
+      EP 0x8b  IN   interrupt  maxpkt=4     bInterval=1
+    IF 5 alt 0  class=0xff sub=0x00  (vendor-specific)  endpoints=4
+      EP 0x01  OUT  interrupt  maxpkt=64    bInterval=1
+      EP 0x82  IN   interrupt  maxpkt=64    bInterval=1
+      EP 0x03  OUT  bulk       maxpkt=512   bInterval=0
+      EP 0x84  IN   bulk       maxpkt=512   bInterval=0
+    IF 5 alt 1  class=0xff sub=0x00  (vendor-specific)  endpoints=4
+      EP 0x01  OUT  interrupt  maxpkt=640   bInterval=1
+      EP 0x82  IN   interrupt  maxpkt=640   bInterval=1
+      EP 0x03  OUT  bulk       maxpkt=512   bInterval=0
+      EP 0x84  IN   bulk       maxpkt=512   bInterval=0
+    IF 5 alt 2  class=0xff sub=0x00  (vendor-specific)  endpoints=4
+      EP 0x01  OUT  interrupt  maxpkt=1024  bInterval=1
+      EP 0x82  IN   interrupt  maxpkt=1024  bInterval=1
+      EP 0x03  OUT  bulk       maxpkt=512   bInterval=0
+      EP 0x84  IN   bulk       maxpkt=512   bInterval=0
+    IF 5 alt 3  class=0xff sub=0x00  (vendor-specific)  endpoints=4
+      EP 0x01  OUT  interrupt  maxpkt=1024  bInterval=1
+      EP 0x82  IN   interrupt  maxpkt=1024  bInterval=1
+      EP 0x03  OUT  interrupt  maxpkt=768   bInterval=1
+      EP 0x84  IN   interrupt  maxpkt=768   bInterval=1
