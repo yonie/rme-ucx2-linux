@@ -54,7 +54,7 @@ static int g_implicit_fb     = 0;   /* off by default; -F enables */
 /*   --fmt 20x4   : 4-byte header + 20 channels × N samples × 4 = up to 564   */
 static int g_out_channels = 24;
 static int g_out_hdr      = 12;
-static int g_trailing_hdr = 1;  /* default trailing — see commit a301bf8 */
+static int g_trailing_hdr = 0;  /* leading default — trailing caused clipping in music */
 #define OUT_CHANNELS      g_out_channels
 #define OUT_HDR           g_out_hdr
 #define OUT_FRAME_BYTES   (OUT_CHANNELS * 4)
@@ -344,7 +344,7 @@ int main(int argc, char *argv[])
 	float dbfs       = -10.0f;
 	float freq       = 1000.0f;
 	int   rate       = 48000;
-	int   layout     = 0;          /* default block — per aliasing measurement */
+	int   layout     = 1;          /* default standard — block caused worse audio per user listening */
 	const char *infile = NULL;
 	const char *capwav = NULL;
 
@@ -443,12 +443,18 @@ int main(int argc, char *argv[])
 	else if (rate == 32000 || rate == 64000 || rate == 128000) { flag = 0; p2_wValue = 0; }
 	CT(0x40, 0x1b, (uint16_t)((p1 & 0xffffffff) >> 16), (uint16_t)((p1 & 0xff00) | flag));
 	CT(0x40, 0x10, p2_wValue, p2_wIndex);
-	/* For UCX II (PID 0x3f82), kext disassembly shows the unmute mask is
-	 * 0x3fffffff (30 channels) — not 0x3ffff (18) like UC. Per the UC
-	 * formula: value=0x3fffffff → wIndex = (value*4) & 0xffff = 0xfffc,
-	 * wValue = value >> 14 = 0xffff. So 24 hw outputs + aux channels are
-	 * all unmuted. Previously only the first 4 were unmuted. */
-	CT(0x40, 0x14, 0xffff, 0xfffc);
+	/* UCX II uses unmute mask 0x3fffffff. Apply UC's hwMuteChannels
+	 * second-branch encoding (which is the branch UC and UCX II both
+	 * take per kext disassembly):
+	 *   wIndex = (value << 14) & 0xffff
+	 *   wValue = (value >> 2)  & 0xffff
+	 * For 0x3fffffff:
+	 *   wIndex = 0xc000  (NOT 0xfffc — that was the first branch's formula
+	 *                     applied wrongly to the wrong value)
+	 *   wValue = 0xffff
+	 * Re-verified 2026-05-19 vs agfline's hwMuteChannels.c lines 70-95 +
+	 * disassembly of UCX II kext branch at performAudioEngineStart 0xa7a8. */
+	CT(0x40, 0x14, 0xffff, 0xc000);
 	#undef CT
 	fprintf(stderr, "init: %d ok, %d failed\n", init_ok, init_fail);
 
