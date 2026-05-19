@@ -15,7 +15,10 @@ FF_INFO_OBJ := tools/ff-info/main.o $(COMMON_OBJ)
 FF_CTL     := tools/ff-ctl/ff-ctl
 FF_CTL_OBJ := tools/ff-ctl/main.o $(COMMON_OBJ)
 
-BINS := $(FF_INFO) $(FF_CTL)
+FF_CAPTURE     := tools/ff-capture/ff-capture
+FF_CAPTURE_OBJ := tools/ff-capture/main.o $(COMMON_OBJ)
+
+BINS := $(FF_INFO) $(FF_CTL) $(FF_CAPTURE)
 
 .PHONY: all clean check-deps run-info
 
@@ -32,6 +35,9 @@ $(FF_INFO): $(FF_INFO_OBJ)
 
 $(FF_CTL): $(FF_CTL_OBJ)
 	$(CC) $^ -o $@ $(LDLIBS)
+
+$(FF_CAPTURE): $(FF_CAPTURE_OBJ)
+	$(CC) $^ -o $@ $(LDLIBS) -lm
 
 %.o: %.c tools/common/ff-usb.h
 	$(CC) $(CFLAGS) -c $< -o $@
