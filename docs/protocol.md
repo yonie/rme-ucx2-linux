@@ -96,6 +96,31 @@ address ranges:
 | `0x3F00` | Heartbeat / keepalive serial |
 | `0x67CD` | Refresh sentinel (the value to write to `0x3E04`) |
 
+## Confirmed by live device (Stage 2)
+
+- Bulk OUT EP 0x0c accepts raw 4-byte commands. Tested with REFRESH
+  (reg=0x3E04, val=0x67CD, wire bytes `CD 67 04 BE`) — device accepted
+  the write and responded with a state dump.
+- Bulk IN EP 0x8d carries the synchronous reply stream as a sequence of
+  4-byte register-write commands, in exactly the same wire format as
+  outbound — `LE32(val | reg<<16 | parity<<31)`. No SysEx envelope.
+- Bulk IN EP 0x85 carries level-meter data in a different binary format
+  (268-byte packets ending in a 4-byte sequence marker `11 11 11 11`,
+  `22 22 22 22`, ...). Decoding TBD in Stage 3.
+- The device starts pushing state immediately after `claim_interface`,
+  before any write — useful for cheap connectivity check, but means we
+  cannot rely on "fresh stream after our write" semantics.
+- The device pushes **only changing / live state**: DSP load (`0x3080`),
+  DSP status (`0x3082`), dynamics meters (`0x3180`), autolevel meters
+  (`0x3380`), DUREC status (`0x3580`+), per-channel config that has
+  changed since boot, etc. Registers at their **default value** (such
+  as `0x3055` CTLROOM_DIM = 0) are not in the dump.
+- Even after REFRESH, the dump excludes default-valued registers, so a
+  newly written register may or may not appear in the reply stream. For
+  verification of static-config writes we'll need either an explicit
+  per-register read command (TBD — kext reverse-engineering target) or
+  physical observation (LED/OLED).
+
 ## Safe initial probes (Stage 2)
 
 In order from safest to most informative:

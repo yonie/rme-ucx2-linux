@@ -1,15 +1,17 @@
 /*
- * ff-ctl — Stage 2 first-round-trip probe.
+ * ff-ctl — control-plane CLI for the RME UCX II in non-CC mode.
  *
- * Claims interface 1 on the UCX II (the bulk register channel), sends a
- * REFRESH command to make the device dump its full register state, and
- * reads back whatever shows up on EP 0x8d (synchronous response) and
- * EP 0x85 (async event stream) for a short window.
+ * Talks to the device's register protocol over the vendor-specific bulk
+ * endpoints on interface 1 (EP 0x0c OUT for writes, EP 0x8d IN for the
+ * synchronous reply/state stream, EP 0x85 IN for async events).
  *
- * The hypothesis: in non-CC mode, the bulk EP carries the same 4-byte
- * commands that oscmix wraps in SysEx on MIDI Port 2 in CC mode, but
- * stripped of the SysEx envelope and base128 packing. So a single
- * 4-byte payload is the smallest valid write.
+ * Subcommands:
+ *   probe           drain IN endpoints, send REFRESH, drain again
+ *   read REG        write zero to REG (no-op), then read the reply stream
+ *   write REG VAL   write VAL to REG, then read the reply stream
+ *   dim on|off      toggle CTLROOM_DIM (reg 0x3055) — visible LED on front panel
+ *   refresh         send REFRESH (reg=0x3e04 val=0x67cd) — full state dump
+ *   watch [secs]    just print decoded incoming register updates
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -23,22 +25,18 @@
 #include <string.h>
 #include <time.h>
 
-/* IF 1 endpoints (see docs/descriptor-dump.txt). */
 #define IF_REGCMD        1
-#define EP_CMD_OUT       0x0c   /* host -> device, register writes */
-#define EP_CMD_REPLY_IN  0x8d   /* device -> host, synchronous reply */
-#define EP_CMD_EVENT_IN  0x85   /* device -> host, async event/notify */
+#define EP_CMD_OUT       0x0c
+#define EP_CMD_REPLY_IN  0x8d
+#define EP_CMD_EVENT_IN  0x85
 
-/* UCX II's REFRESH command — write `refresh sentinel` to reg `refresh trigger`
- * and the device dumps its complete register state back. Both values
- * straight from vendor/oscmix/device_ffucxii.c.
- */
 #define REG_REFRESH      0x3E04
 #define VAL_REFRESH      0x67CD
+#define REG_CTLROOM_DIM  0x3055
 
-/* Build a 4-byte little-endian RME register-write command.
- * Same parity calculation as vendor/oscmix/oscmix.c:setreg() so the device
- * accepts it. Resulting popcount of the 32-bit word is always odd. */
+/* Encode (reg,val) into the 4-byte LE32 form the device expects.
+ * Bit 31 is set if needed to make the 32-bit popcount odd, matching
+ * vendor/oscmix/oscmix.c:setreg. */
 static void
 pack_cmd(unsigned char buf[4], uint16_t reg, uint16_t val)
 {
@@ -55,9 +53,6 @@ pack_cmd(unsigned char buf[4], uint16_t reg, uint16_t val)
 	buf[3] = (unsigned char)((regval >> 24) & 0xff);
 }
 
-/* Decode an incoming 4-byte command-word back to (reg, val).
- * Matches vendor/oscmix/oscmix.c:handleregs() — reg in bits 16..30, val in
- * bits 0..15 (sign-extended), bit 31 is parity. */
 static void
 unpack_cmd(const unsigned char buf[4], uint16_t *reg, int16_t *val)
 {
@@ -66,121 +61,272 @@ unpack_cmd(const unsigned char buf[4], uint16_t *reg, int16_t *val)
 	             ((uint32_t)buf[2] << 16) |
 	             ((uint32_t)buf[3] << 24);
 	*reg = (uint16_t)((w >> 16) & 0x7fff);
-	*val = (int16_t)(w & 0xffff);   /* sign-extends naturally on assignment */
+	*val = (int16_t)(w & 0xffff);
 }
 
-static void
-hexdump(const unsigned char *p, int n)
+/* Send a single 4-byte register write. */
+static int
+send_cmd(libusb_device_handle *h, uint16_t reg, uint16_t val)
 {
-	for (int i = 0; i < n; i++) {
-		printf("%02x%s",
-		       p[i],
-		       (i % 16 == 15 || i == n - 1) ? "\n" : " ");
+	unsigned char cmd[4];
+	int wrote = 0;
+	pack_cmd(cmd, reg, val);
+	int rc = libusb_bulk_transfer(h, EP_CMD_OUT, cmd, sizeof cmd, &wrote, 1000);
+	if (rc != 0) {
+		fprintf(stderr, "bulk OUT EP 0x%02x: %s\n", EP_CMD_OUT, ff_err(rc));
+		return rc;
 	}
+	if (wrote != 4) {
+		fprintf(stderr, "short write on EP 0x%02x: %d/4\n", EP_CMD_OUT, wrote);
+		return -1;
+	}
+	return 0;
 }
 
+/* Drain an IN endpoint until it times out, decoding 4-byte commands.
+ * Returns total bytes received. */
 static int
 drain_in(libusb_device_handle *h, uint8_t ep, const char *label,
-         int timeout_ms, int max_reads)
+         int per_read_timeout_ms, int max_reads, int verbose)
 {
-	unsigned char buf[1024];
+	unsigned char buf[2048];
 	int reads = 0;
-	int total_bytes = 0;
+	int total = 0;
 
-	while (reads < max_reads) {
+	for (; reads < max_reads; reads++) {
 		int got = 0;
-		int rc = libusb_bulk_transfer(h, ep, buf, sizeof buf, &got, timeout_ms);
-		if (rc == LIBUSB_ERROR_TIMEOUT) {
-			if (reads == 0)
-				printf("[%s EP 0x%02x] no data (timeout after %d ms)\n",
-				       label, ep, timeout_ms);
+		int rc = libusb_bulk_transfer(h, ep, buf, sizeof buf, &got,
+		                              per_read_timeout_ms);
+		if (rc == LIBUSB_ERROR_TIMEOUT)
 			break;
-		}
 		if (rc != 0) {
-			printf("[%s EP 0x%02x] error: %s\n", label, ep, ff_err(rc));
+			fprintf(stderr, "[%s EP 0x%02x] error: %s\n",
+			        label, ep, ff_err(rc));
 			return rc;
 		}
-		printf("[%s EP 0x%02x] %d bytes:\n", label, ep, got);
-		hexdump(buf, got);
-
-		/* If the payload looks like a stream of 4-byte commands, decode. */
-		if (got > 0 && (got % 4) == 0) {
-			printf("    as register updates:\n");
+		total += got;
+		if (verbose && got > 0 && (got % 4) == 0) {
 			for (int i = 0; i < got; i += 4) {
 				uint16_t reg;
 				int16_t val;
 				unpack_cmd(buf + i, &reg, &val);
-				printf("      reg=0x%04x val=0x%04x (%d)\n",
-				       reg, (uint16_t)val, val);
+				/* Filter out the rampant 0x0000 padding — keep real updates. */
+				if (reg == 0 && val == 0)
+					continue;
+				printf("  [%s] reg=0x%04x val=0x%04x (%d)\n",
+				       label, reg, (uint16_t)val, val);
 			}
 		}
-		total_bytes += got;
-		reads++;
 	}
-	return total_bytes;
+	return total;
 }
 
+/* Claim IF 1, kick out any kernel driver if present. */
 static int
-do_probe(struct ff_dev *d)
+claim(struct ff_dev *d)
 {
-	int rc;
-
-	/* IF 2 (USB-MIDI) is bound by the kernel; auto-detach as we touch IF 1. */
-	rc = libusb_claim_interface(d->handle, IF_REGCMD);
-	if (rc != 0) {
-		fprintf(stderr, "claim_interface(%d): %s\n", IF_REGCMD, ff_err(rc));
-		return rc;
-	}
-
-	/* IF 1 has no alt settings other than 0; no set_interface_alt_setting call
-	 * is required — but issue one anyway to make sure the device is in a
-	 * known state. */
-	rc = libusb_set_interface_alt_setting(d->handle, IF_REGCMD, 0);
+	int rc = libusb_claim_interface(d->handle, IF_REGCMD);
 	if (rc != 0)
-		fprintf(stderr, "set_alt(%d,0): %s (continuing)\n", IF_REGCMD, ff_err(rc));
+		fprintf(stderr, "claim_interface(%d): %s\n", IF_REGCMD, ff_err(rc));
+	return rc;
+}
 
-	/* Step 1: drain both IN endpoints first, in case the device pushed
-	 * any initial state on attach. Short timeouts — we expect nothing yet. */
-	puts("--- step 1: drain IN endpoints before sending anything ---");
-	drain_in(d->handle, EP_CMD_REPLY_IN, "reply", 100, 5);
-	drain_in(d->handle, EP_CMD_EVENT_IN, "event", 100, 5);
-
-	/* Step 2: send the REFRESH command. */
-	unsigned char cmd[4];
-	pack_cmd(cmd, REG_REFRESH, VAL_REFRESH);
-	printf("\n--- step 2: send REFRESH (reg=0x%04x val=0x%04x) ---\n",
-	       REG_REFRESH, VAL_REFRESH);
-	printf("wire bytes: ");
-	hexdump(cmd, 4);
-
-	int wrote = 0;
-	rc = libusb_bulk_transfer(d->handle, EP_CMD_OUT, cmd, sizeof cmd,
-	                          &wrote, 1000);
-	if (rc != 0) {
-		fprintf(stderr, "bulk OUT EP 0x%02x: %s\n", EP_CMD_OUT, ff_err(rc));
-		libusb_release_interface(d->handle, IF_REGCMD);
-		return rc;
-	}
-	printf("wrote %d bytes OK\n", wrote);
-
-	/* Step 3: collect everything coming back, for ~1 second. */
-	puts("\n--- step 3: drain IN endpoints after REFRESH ---");
-	drain_in(d->handle, EP_CMD_REPLY_IN, "reply", 500, 50);
-	drain_in(d->handle, EP_CMD_EVENT_IN, "event", 200, 50);
-
+static void
+release(struct ff_dev *d)
+{
 	libusb_release_interface(d->handle, IF_REGCMD);
+}
+
+/* --- subcommands ------------------------------------------------------- */
+
+static int
+cmd_probe(struct ff_dev *d)
+{
+	if (claim(d) != 0)
+		return 1;
+	puts("draining IN endpoints (pre-write)...");
+	int a = drain_in(d->handle, EP_CMD_REPLY_IN, "reply", 100, 20, 1);
+	int b = drain_in(d->handle, EP_CMD_EVENT_IN, "event", 100, 20, 1);
+	printf("  pre-write totals: reply=%d bytes, event=%d bytes\n\n", a, b);
+
+	printf("sending REFRESH reg=0x%04x val=0x%04x\n", REG_REFRESH, VAL_REFRESH);
+	if (send_cmd(d->handle, REG_REFRESH, VAL_REFRESH) != 0) {
+		release(d);
+		return 1;
+	}
+
+	puts("draining IN endpoints (post-REFRESH)...");
+	a = drain_in(d->handle, EP_CMD_REPLY_IN, "reply", 500, 200, 1);
+	b = drain_in(d->handle, EP_CMD_EVENT_IN, "event", 200, 50, 1);
+	printf("  post-REFRESH totals: reply=%d bytes, event=%d bytes\n", a, b);
+	release(d);
 	return 0;
 }
 
-int main(void)
+static int
+cmd_refresh(struct ff_dev *d)
 {
+	if (claim(d) != 0)
+		return 1;
+	int rc = send_cmd(d->handle, REG_REFRESH, VAL_REFRESH);
+	if (rc == 0)
+		puts("REFRESH sent");
+	release(d);
+	return rc == 0 ? 0 : 1;
+}
+
+/* Drain pre-write state for a moment so the post-write echo stands out. */
+static int
+quiesce_reply(libusb_device_handle *h)
+{
+	unsigned char buf[2048];
+	int total = 0;
+	for (int i = 0; i < 50; i++) {
+		int got = 0;
+		int rc = libusb_bulk_transfer(h, EP_CMD_REPLY_IN, buf, sizeof buf,
+		                              &got, 100);
+		if (rc == LIBUSB_ERROR_TIMEOUT)
+			break;
+		if (rc != 0)
+			return rc;
+		total += got;
+	}
+	return total;
+}
+
+/* Drain EP 0x8d for `timeout_ms` and look for a register matching `reg`.
+ * Returns 1 if found (and writes the seen value to *seen_val), 0 if not. */
+static int
+look_for_reg(libusb_device_handle *h, uint16_t reg, uint16_t *seen_val,
+             int timeout_ms)
+{
+	unsigned char buf[2048];
+	time_t start = time(NULL);
+	while (time(NULL) - start < timeout_ms / 1000 + 1) {
+		int got = 0;
+		int rc = libusb_bulk_transfer(h, EP_CMD_REPLY_IN, buf, sizeof buf,
+		                              &got, 100);
+		if (rc == LIBUSB_ERROR_TIMEOUT)
+			continue;
+		if (rc != 0)
+			return rc;
+		for (int i = 0; i + 4 <= got; i += 4) {
+			uint16_t r;
+			int16_t v;
+			unpack_cmd(buf + i, &r, &v);
+			if (r == reg) {
+				*seen_val = (uint16_t)v;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+static int
+cmd_write(struct ff_dev *d, uint16_t reg, uint16_t val)
+{
+	if (claim(d) != 0)
+		return 1;
+
+	/* Drain the pre-write state so our echo stands out. */
+	int q = quiesce_reply(d->handle);
+	if (q > 0)
+		printf("(quiesced %d pre-write bytes)\n", q);
+
+	int rc = send_cmd(d->handle, reg, val);
+	if (rc == 0) {
+		unsigned char buf[4];
+		pack_cmd(buf, reg, val);
+		printf("wrote reg=0x%04x val=0x%04x (wire: %02x %02x %02x %02x)\n",
+		       reg, val, buf[0], buf[1], buf[2], buf[3]);
+
+		/* Look for the device echoing our register back with its new value. */
+		uint16_t seen = 0;
+		int hit = look_for_reg(d->handle, reg, &seen, 500);
+		if (hit > 0) {
+			printf("verify: device echoed reg=0x%04x val=0x%04x (%s)\n",
+			       reg, seen,
+			       seen == val ? "MATCH" : "MISMATCH");
+		} else if (hit == 0) {
+			printf("verify: reg=0x%04x not echoed within 500 ms "
+			       "(it may be read-only or rate-throttled)\n", reg);
+		} else {
+			printf("verify: error reading reply stream: %s\n", ff_err(hit));
+		}
+	}
+	release(d);
+	return rc == 0 ? 0 : 1;
+}
+
+static int
+cmd_dim(struct ff_dev *d, int on)
+{
+	return cmd_write(d, REG_CTLROOM_DIM, on ? 1 : 0);
+}
+
+static int
+cmd_watch(struct ff_dev *d, int secs)
+{
+	if (claim(d) != 0)
+		return 1;
+	printf("watching reg stream for %d s (Ctrl-C to stop early)...\n", secs);
+	time_t deadline = time(NULL) + secs;
+	while (time(NULL) < deadline) {
+		drain_in(d->handle, EP_CMD_REPLY_IN, "reply", 200, 50, 1);
+		drain_in(d->handle, EP_CMD_EVENT_IN, "event", 100, 5, 1);
+	}
+	release(d);
+	return 0;
+}
+
+static void
+usage(void)
+{
+	fputs("usage:\n"
+	      "  ff-ctl probe           # drain IN, send REFRESH, drain again\n"
+	      "  ff-ctl refresh         # send REFRESH command only\n"
+	      "  ff-ctl read REG        # read REG by writing zero (placeholder)\n"
+	      "  ff-ctl write REG VAL   # write VAL to REG (hex, e.g. 0x3055 0x1)\n"
+	      "  ff-ctl dim on|off      # toggle CTLROOM_DIM (front-panel LED)\n"
+	      "  ff-ctl watch [secs]    # print decoded register stream\n",
+	      stderr);
+}
+
+int main(int argc, char *argv[])
+{
+	if (argc < 2) {
+		usage();
+		return 1;
+	}
+
 	struct ff_dev d;
 	if (ff_open(&d) != 0)
 		return 1;
-	printf("device: %s %s  serial=%s  bcd=0x%04x\n\n",
-	       d.manufacturer, d.product, d.serial, d.bcd_device);
+	printf("device: %s  serial=%s\n", d.product, d.serial);
 
-	int rc = do_probe(&d);
+	int rc;
+	const char *sub = argv[1];
+
+	if (strcmp(sub, "probe") == 0) {
+		rc = cmd_probe(&d);
+	} else if (strcmp(sub, "refresh") == 0) {
+		rc = cmd_refresh(&d);
+	} else if (strcmp(sub, "write") == 0 && argc == 4) {
+		uint16_t reg = (uint16_t)strtoul(argv[2], NULL, 0);
+		uint16_t val = (uint16_t)strtoul(argv[3], NULL, 0);
+		rc = cmd_write(&d, reg, val);
+	} else if (strcmp(sub, "dim") == 0 && argc == 3) {
+		int on = (strcmp(argv[2], "on") == 0);
+		rc = cmd_dim(&d, on);
+	} else if (strcmp(sub, "watch") == 0) {
+		int secs = (argc == 3) ? atoi(argv[2]) : 5;
+		rc = cmd_watch(&d, secs);
+	} else {
+		usage();
+		rc = 1;
+	}
+
 	ff_close(&d);
-	return rc == 0 ? 0 : 1;
+	return rc ? 1 : 0;
 }
