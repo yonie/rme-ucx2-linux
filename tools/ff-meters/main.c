@@ -33,13 +33,12 @@
 static volatile sig_atomic_t stop = 0;
 static void on_sig(int s) { (void)s; stop = 1; }
 
+#include "ff-channels.h"
+
 #define EP_METER  0x85
 #define PKT_BYTES 268
 #define HDR_WORDS 66
-
-static const char *out_names[] = {
-	"An1","An2","An3","An4","An5","An6","Ph7","Ph8",
-};
+#define out_names ff_out_short
 
 int main(int argc, char *argv[])
 {

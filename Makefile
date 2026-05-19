@@ -6,7 +6,7 @@ CFLAGS    ?= -O2 -g
 CFLAGS    += -Wall -Wextra -Wshadow -std=c11 -Itools/common $(shell pkg-config --cflags $(PKG))
 LDLIBS    += $(shell pkg-config --libs $(PKG))
 
-COMMON_SRC := tools/common/ff-usb.c
+COMMON_SRC := tools/common/ff-usb.c tools/common/ff-channels.c
 COMMON_OBJ := $(COMMON_SRC:.c=.o)
 
 FF_INFO    := tools/ff-info/ff-info

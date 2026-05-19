@@ -16,6 +16,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ff-usb.h"
+#include "ff-channels.h"
 
 #include <errno.h>
 #include <inttypes.h>

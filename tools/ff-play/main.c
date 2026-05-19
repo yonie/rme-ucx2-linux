@@ -22,6 +22,7 @@
 #define _DEFAULT_SOURCE
 
 #include "ff-usb.h"
+#include "ff-channels.h"
 
 #include <math.h>
 #include <signal.h>
@@ -413,11 +414,13 @@ int main(int argc, char *argv[])
 	if (ff_open(&d) != 0) return 1;
 	fprintf(stderr, "device: %s\n", d.product);
 	if (src.tone_mode)
-		fprintf(stderr, "tone: %.1f Hz at %.1f dBFS on ch %d for %d s (layout=%s)\n",
-		        freq, dbfs, channel, secs, layout == 1 ? "standard" : "block");
+		fprintf(stderr, "tone: %.1f Hz at %.1f dBFS on ch %d (%s) for %d s (layout=%s)\n",
+		        freq, dbfs, channel, ff_out_names[channel], secs,
+		        layout == 1 ? "standard" : "block");
 	else
-		fprintf(stderr, "music: %s at %.1f dBFS on ch 0+1 (layout=%s)\n",
-		        infile, dbfs, layout == 1 ? "standard" : "block");
+		fprintf(stderr, "music: %s at %.1f dBFS on ch 0+1 (%s + %s) (layout=%s)\n",
+		        infile, dbfs, ff_out_names[0], ff_out_names[1],
+		        layout == 1 ? "standard" : "block");
 
 	int rc = libusb_claim_interface(d.handle, IF_AUDIO);
 	if (rc != 0) { fprintf(stderr, "claim: %s\n", ff_err(rc)); return 1; }

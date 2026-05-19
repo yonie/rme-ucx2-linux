@@ -14,6 +14,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ff-usb.h"
+#include "ff-channels.h"
 
 #include <math.h>
 #include <signal.h>
@@ -280,12 +281,7 @@ int main(int argc, char *argv[])
 	double elapsed = (now.tv_sec - start.tv_sec) +
 	                 (now.tv_nsec - start.tv_nsec) / 1e9;
 	(void)elapsed;
-	static const char *names[IN_CHANNELS] = {
-		"Mic/Line 1","Mic/Line 2","Inst/Line 3","Inst/Line 4",
-		"Analog 5","Analog 6","Analog 7","Analog 8",
-		"SPDIF L","SPDIF R","AES L","AES R",
-		"ADAT 1","ADAT 2","ADAT 3","ADAT 4","ADAT 5","ADAT 6","ADAT 7","ADAT 8",
-	};
+	const char *const *names = ff_in_names;
 	fprintf(stderr, "\nOUT: %ld pkts (%ld errs)   IN: %ld pkts (%ld errs, %ld bad)\n",
 	        out_pkts, atomic_load(&s.out_errs),
 	        in_pkts, atomic_load(&s.in_errs), atomic_load(&s.in_bad));
