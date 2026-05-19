@@ -90,6 +90,12 @@ static atomic_long in_total_samples;
 static atomic_long out_total_samples;
 static atomic_int  running;
 
+/* Capture-to-WAV state (optional, enabled by -o). Writes block→standard
+ * transposed float32 LE mono of IN ch 0 (Mic/Line 1) since that's the
+ * common diagnostic channel. */
+static FILE *g_cap_wav = NULL;
+static atomic_long g_cap_frames;
+
 /* Choose how many frames to put in the next OUT packet, using IN-vs-OUT
  * imbalance to track the device's true clock.
  *
@@ -256,10 +262,50 @@ in_cb(struct libusb_transfer *t)
 		if (len >= IN_HDR && ((len - IN_HDR) % IN_FRAME_BYTES) == 0) {
 			int frames = (len - IN_HDR) / IN_FRAME_BYTES;
 			atomic_fetch_add(&in_total_samples, frames);
+			if (g_cap_wav && frames > 0) {
+				/* IN is block-interleaved: ch0 samples 0..N-1 are at the
+				 * start of the audio payload. */
+				unsigned char *data = libusb_get_iso_packet_buffer_simple(t, p);
+				float *audio = (float *)(data + IN_HDR);
+				/* Write ch 0's N samples (first N floats). */
+				fwrite(audio, sizeof(float), frames, g_cap_wav);
+				atomic_fetch_add(&g_cap_frames, frames);
+			}
 		}
 	}
 	if (atomic_load(&running))
 		libusb_submit_transfer(t);
+}
+
+static void
+write_wav_header_mono(FILE *f, int rate)
+{
+	uint8_t h[44] = {0};
+	uint32_t byte_rate = rate * 4;
+	memcpy(h + 0, "RIFF", 4);
+	memcpy(h + 8, "WAVE", 4);
+	memcpy(h + 12, "fmt ", 4);
+	h[16] = 16; h[20] = 3;       /* IEEE float */
+	h[22] = 1;                   /* mono */
+	h[24] = rate; h[25] = rate >> 8; h[26] = rate >> 16; h[27] = rate >> 24;
+	h[28] = byte_rate; h[29] = byte_rate >> 8;
+	h[30] = byte_rate >> 16; h[31] = byte_rate >> 24;
+	h[32] = 4;                   /* block_align mono float = 4 */
+	h[34] = 32;
+	memcpy(h + 36, "data", 4);
+	fwrite(h, 1, 44, f);
+}
+
+static void
+patch_wav_header(FILE *f, uint32_t data_bytes)
+{
+	uint32_t riff = 36 + data_bytes;
+	uint8_t b[4];
+	b[0] = riff; b[1] = riff >> 8; b[2] = riff >> 16; b[3] = riff >> 24;
+	fseek(f, 4, SEEK_SET); fwrite(b, 1, 4, f);
+	b[0] = data_bytes; b[1] = data_bytes >> 8;
+	b[2] = data_bytes >> 16; b[3] = data_bytes >> 24;
+	fseek(f, 40, SEEK_SET); fwrite(b, 1, 4, f);
 }
 
 static void
@@ -274,7 +320,8 @@ usage(void)
 	      "  -r RATE     target sample rate (default 48000)\n"
 	      "  -l LAYOUT   block | standard (default standard)\n"
 	      "  -b N        packets per iso transfer (default 8; 32→~32ms buffer)\n"
-	      "  -F          enable implicit feedback (default off — fixed 6/microframe)\n",
+	      "  -F          enable implicit feedback (default off — fixed 6/microframe)\n"
+	      "  -o WAV      capture IN ch 0 (Mic 1) to mono WAV for analysis\n",
 	      stderr);
 }
 
@@ -287,6 +334,7 @@ int main(int argc, char *argv[])
 	int   rate       = 48000;
 	int   layout     = 1;
 	const char *infile = NULL;
+	const char *capwav = NULL;
 
 	int ai = 1;
 	while (ai < argc) {
@@ -302,6 +350,7 @@ int main(int argc, char *argv[])
 		}
 		else if (!strcmp(argv[ai], "-b") && ai + 1 < argc) g_packets_per_xfer = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-F")) g_implicit_fb = 1;
+		else if (!strcmp(argv[ai], "-o") && ai + 1 < argc) capwav = argv[++ai];
 		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
@@ -321,6 +370,15 @@ int main(int argc, char *argv[])
 		src.music_frames = load_music(infile, rate, &src.music);
 		if (src.music_frames == 0) return 1;
 		secs = (int)(src.music_frames / rate) + 2;
+	}
+
+	if (capwav) {
+		g_cap_wav = fopen(capwav, "wb+");
+		if (!g_cap_wav) { perror(capwav); return 1; }
+		write_wav_header_mono(g_cap_wav, rate);
+		atomic_init(&g_cap_frames, 0);
+		fprintf(stderr, "capturing IN ch 0 (mic) to %s (mono float32 @ %d Hz)\n",
+		        capwav, rate);
 	}
 
 	atomic_init(&out_packets, 0);
@@ -365,7 +423,12 @@ int main(int argc, char *argv[])
 	else if (rate == 32000 || rate == 64000 || rate == 128000) { flag = 0; p2_wValue = 0; }
 	CT(0x40, 0x1b, (uint16_t)((p1 & 0xffffffff) >> 16), (uint16_t)((p1 & 0xff00) | flag));
 	CT(0x40, 0x10, p2_wValue, p2_wIndex);
-	CT(0x40, 0x14, 0x000f, 0xfffc);
+	/* For UCX II (PID 0x3f82), kext disassembly shows the unmute mask is
+	 * 0x3fffffff (30 channels) — not 0x3ffff (18) like UC. Per the UC
+	 * formula: value=0x3fffffff → wIndex = (value*4) & 0xffff = 0xfffc,
+	 * wValue = value >> 14 = 0xffff. So 24 hw outputs + aux channels are
+	 * all unmuted. Previously only the first 4 were unmuted. */
+	CT(0x40, 0x14, 0xffff, 0xfffc);
 	#undef CT
 	fprintf(stderr, "init: %d ok, %d failed\n", init_ok, init_fail);
 
@@ -437,6 +500,12 @@ int main(int argc, char *argv[])
 
 	libusb_set_interface_alt_setting(d.handle, IF_AUDIO, 0);
 	libusb_release_interface(d.handle, IF_AUDIO);
+	if (g_cap_wav) {
+		long n = atomic_load(&g_cap_frames);
+		patch_wav_header(g_cap_wav, (uint32_t)(n * 4));
+		fclose(g_cap_wav);
+		fprintf(stderr, "captured %ld frames to mono WAV\n", n);
+	}
 	if (src.music) free(src.music);
 	ff_close(&d);
 	return 0;

@@ -7,6 +7,7 @@
 /tools/ff-capture/ff-capture
 /tools/ff-play/ff-play
 /vendor/kext/
+/vendor/macos-drivers/
 /captures/*.log
 !/captures/README.md
 /build/
