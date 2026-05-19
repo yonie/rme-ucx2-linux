@@ -49,12 +49,17 @@ static int g_implicit_fb     = 0;   /* off by default; -F enables */
 #define NUM_TRANSFERS    g_num_transfers
 #define PACKETS_PER_XFER g_packets_per_xfer
 
-/* OUT packet shape — 588-byte max */
-#define OUT_CHANNELS     24
-#define OUT_HDR          12
-#define OUT_FRAME_BYTES  (OUT_CHANNELS * 4)
+/* OUT packet shape — chosen by command-line: */
+/*   --fmt 24x12  : 12-byte header + 24 channels × 6 samples × 4 = 588 bytes  */
+/*   --fmt 20x4   : 4-byte header + 20 channels × N samples × 4 = up to 564   */
+static int g_out_channels = 24;
+static int g_out_hdr      = 12;
+#define OUT_CHANNELS      g_out_channels
+#define OUT_HDR           g_out_hdr
+#define OUT_FRAME_BYTES   (OUT_CHANNELS * 4)
 #define OUT_NOMINAL_FRAMES 6
-#define OUT_MAX_PKT      (OUT_HDR + OUT_NOMINAL_FRAMES * OUT_FRAME_BYTES)  /* 588 */
+/* Allocate max possible packet size = 588 bytes regardless of format */
+#define OUT_BUFFER_MAX    588
 
 /* IN packet shape — 564-byte max */
 #define IN_CHANNELS      20
@@ -321,7 +326,8 @@ usage(void)
 	      "  -l LAYOUT   block | standard (default standard)\n"
 	      "  -b N        packets per iso transfer (default 8; 32→~32ms buffer)\n"
 	      "  -F          enable implicit feedback (default off — fixed 6/microframe)\n"
-	      "  -o WAV      capture IN ch 0 (Mic 1) to mono WAV for analysis\n",
+	      "  -o WAV      capture IN ch 0 (Mic 1) to mono WAV for analysis\n"
+	      "  --fmt FMT   OUT packet format: 24x12 (default) or 20x4 (mirrors IN)\n",
 	      stderr);
 }
 
@@ -332,7 +338,7 @@ int main(int argc, char *argv[])
 	float dbfs       = -10.0f;
 	float freq       = 1000.0f;
 	int   rate       = 48000;
-	int   layout     = 1;
+	int   layout     = 0;          /* default block — per aliasing measurement */
 	const char *infile = NULL;
 	const char *capwav = NULL;
 
@@ -351,6 +357,12 @@ int main(int argc, char *argv[])
 		else if (!strcmp(argv[ai], "-b") && ai + 1 < argc) g_packets_per_xfer = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-F")) g_implicit_fb = 1;
 		else if (!strcmp(argv[ai], "-o") && ai + 1 < argc) capwav = argv[++ai];
+		else if (!strcmp(argv[ai], "--fmt") && ai + 1 < argc) {
+			const char *fmt = argv[++ai];
+			if (!strcmp(fmt, "24x12")) { g_out_channels = 24; g_out_hdr = 12; }
+			else if (!strcmp(fmt, "20x4"))  { g_out_channels = 20; g_out_hdr = 4; }
+			else fprintf(stderr, "unknown --fmt %s; use 24x12 or 20x4\n", fmt);
+		}
 		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
@@ -442,9 +454,9 @@ int main(int argc, char *argv[])
 	memset(in_x, 0, sizeof in_x);
 	for (int i = 0; i < NUM_TRANSFERS; i++) {
 		out_x[i] = libusb_alloc_transfer(PACKETS_PER_XFER);
-		unsigned char *ob = malloc(PACKETS_PER_XFER * OUT_MAX_PKT);
+		unsigned char *ob = malloc(PACKETS_PER_XFER * OUT_BUFFER_MAX);
 		libusb_fill_iso_transfer(out_x[i], d.handle, EP_AUDIO_OUT,
-		                         ob, PACKETS_PER_XFER * OUT_MAX_PKT,
+		                         ob, PACKETS_PER_XFER * OUT_BUFFER_MAX,
 		                         PACKETS_PER_XFER, out_cb, NULL, 1000);
 		fill_out_transfer(out_x[i]);
 		rc = libusb_submit_transfer(out_x[i]);
