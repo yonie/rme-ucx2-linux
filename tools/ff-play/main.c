@@ -54,7 +54,7 @@ static int g_implicit_fb     = 0;   /* off by default; -F enables */
 /*   --fmt 20x4   : 4-byte header + 20 channels × N samples × 4 = up to 564   */
 static int g_out_channels = 24;
 static int g_out_hdr      = 12;
-static int g_trailing_hdr = 0;  /* if 1, put 12-byte block at END of packet */
+static int g_trailing_hdr = 1;  /* default trailing — see commit a301bf8 */
 #define OUT_CHANNELS      g_out_channels
 #define OUT_HDR           g_out_hdr
 #define OUT_FRAME_BYTES   (OUT_CHANNELS * 4)
@@ -331,7 +331,9 @@ usage(void)
 	      "  -b N        packets per iso transfer (default 8; 32→~32ms buffer)\n"
 	      "  -F          enable implicit feedback (default off — fixed 6/microframe)\n"
 	      "  -o WAV      capture IN ch 0 (Mic 1) to mono WAV for analysis\n"
-	      "  --fmt FMT   OUT packet format: 24x12 (default) or 20x4 (mirrors IN)\n",
+	      "  --fmt FMT   OUT packet format: 24x12 (default) or 20x4 (mirrors IN)\n"
+	      "  --leading-hdr / --trailing-hdr   where to place the 12-byte header\n"
+	      "                                   (default: trailing — per spectral measurement)\n",
 	      stderr);
 }
 
@@ -368,6 +370,7 @@ int main(int argc, char *argv[])
 			else fprintf(stderr, "unknown --fmt %s; use 24x12 or 20x4\n", fmt);
 		}
 		else if (!strcmp(argv[ai], "--trailing-hdr")) g_trailing_hdr = 1;
+		else if (!strcmp(argv[ai], "--leading-hdr"))  g_trailing_hdr = 0;
 		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
