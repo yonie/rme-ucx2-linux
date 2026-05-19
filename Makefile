@@ -69,6 +69,23 @@ tools/ff-pw/main.o: tools/ff-pw/main.c tools/common/ff-usb.h
 $(FF_PW): $(FF_PW_OBJ)
 	$(CC) $^ -o $@ $(LDLIBS) $(PW_LIBS) -lm -lpthread
 
+# SPA plugin — a shared library loaded by PipeWire
+SPA_PKG  := libspa-0.2
+SPA_CFLAGS := $(shell pkg-config --cflags $(SPA_PKG)) -fPIC
+SPA_LIBS   := $(shell pkg-config --libs $(SPA_PKG))
+SPA_SRC := spa/rme-ucx2/plugin.c spa/rme-ucx2/ucx2-device.c spa/rme-ucx2/ucx2-stub-node.c
+SPA_OBJ := $(SPA_SRC:.c=.o)
+SPA_SO  := spa/rme-ucx2/libspa-rme-ucx2.so
+
+$(SPA_OBJ): spa/rme-ucx2/%.o: spa/rme-ucx2/%.c
+	$(CC) -Wall -Wextra -std=c11 -O2 -g -D_GNU_SOURCE $(SPA_CFLAGS) -c $< -o $@
+
+$(SPA_SO): $(SPA_OBJ)
+	$(CC) -shared -o $@ $^ $(SPA_LIBS)
+
+spa: $(SPA_SO)
+.PHONY: spa
+
 %.o: %.c tools/common/ff-usb.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
