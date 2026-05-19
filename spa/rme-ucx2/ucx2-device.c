@@ -165,11 +165,12 @@ impl_init(const struct spa_handle_factory *factory,
 
 	spa_return_val_if_fail(handle != NULL, -EINVAL);
 
+	this = (struct impl *) handle;
+	memset(this, 0, sizeof(*this));
+
 	handle->get_interface = impl_get_interface;
 	handle->clear         = impl_clear;
 
-	this = (struct impl *) handle;
-	memset(this, 0, sizeof(*this));
 	this->log = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_Log);
 	spa_log_topic_init(this->log, &log_topic);
 
@@ -183,6 +184,8 @@ impl_init(const struct spa_handle_factory *factory,
 	this->info     = SPA_DEVICE_INFO_INIT();
 	this->info.flags = 0;
 
+	/* static so the dict has program lifetime — info.props is
+	 * referenced beyond this function's return. */
 	static const struct spa_dict_item dev_items[] = {
 		SPA_DICT_ITEM_INIT(SPA_KEY_DEVICE_API,         "rme-ucx2"),
 		SPA_DICT_ITEM_INIT(SPA_KEY_MEDIA_CLASS,        "Audio/Device"),
@@ -194,7 +197,8 @@ impl_init(const struct spa_handle_factory *factory,
 		SPA_DICT_ITEM_INIT(SPA_KEY_DEVICE_PRODUCT_ID,  "0x3f82"),
 		SPA_DICT_ITEM_INIT(SPA_KEY_DEVICE_PRODUCT_NAME, "Fireface UCX II"),
 	};
-	this->info.props = &SPA_DICT_INIT_ARRAY(dev_items);
+	static const struct spa_dict dev_dict = SPA_DICT_INIT_ARRAY(dev_items);
+	this->info.props = &dev_dict;
 	return 0;
 }
 

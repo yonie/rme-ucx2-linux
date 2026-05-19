@@ -130,6 +130,7 @@ stub_init(const struct spa_handle_factory *factory,
 	(void)info; (void)support; (void)n_support;
 	struct stub_impl *this = (struct stub_impl *) handle;
 	memset(this, 0, sizeof(*this));
+	/* set vtable AFTER memset (the memset would otherwise zero them). */
 	handle->get_interface = stub_get_interface;
 	handle->clear = stub_clear;
 
