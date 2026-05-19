@@ -40,13 +40,15 @@
 
 #define NUM_TRANSFERS    8
 #define PACKETS_PER_XFER 8
-/* Match the IN layout: 4-byte header + 20 channels × 6 samples × 4 bytes
- * block-interleaved = 484 bytes per microframe. The IN max was 564 (=4 +
- * 7*80) but at 48 kHz we observed 99.9% of packets are 484 (6 samples).
- * OUT's higher max (588 vs 564) is probably for occasional 7-sample
- * microframes the host may need to send. */
-#define OUT_CHANNELS     20
-#define HDR_BYTES        4
+/* OUT max packet is 588 bytes (vs IN 564). Working hypothesis: OUT has
+ * 24 channels × 6 samples × 4 bytes block-interleaved + 12-byte header
+ * = 12 + 576 = 588 bytes exactly. The extra channels (20-23) are likely
+ * monitor / talkback / loopback slots. Earlier we matched IN's 20ch
+ * layout for OUT which produces recognizable-but-distorted playback —
+ * consistent with bytes shifting because of the wrong header/channel
+ * count. */
+#define OUT_CHANNELS     24
+#define HDR_BYTES        12
 #define BYTES_PER_FRAME  (OUT_CHANNELS * 4)
 #define FRAMES_PER_PACKET 6
 #define PKT_BYTES        (HDR_BYTES + FRAMES_PER_PACKET * BYTES_PER_FRAME)
@@ -137,8 +139,10 @@ fill_transfer(unsigned char *buf)
 
 	for (int p = 0; p < PACKETS_PER_XFER; p++) {
 		unsigned char *pkt = buf + p * PKT_BYTES;
-		/* Header = 4-byte counter LE32, incrementing by frames_per_packet.
-		 * RME UC convention; UCX II may treat it the same way. */
+		/* 12-byte header: 4-byte counter (UC convention) + 8 bytes zero.
+		 * Exact content of bytes 4..11 TBD — they may need to be zero,
+		 * may need a second counter, etc. */
+		memset(pkt, 0, HDR_BYTES);
 		uint32_t id = src.unk_id;
 		pkt[0] = (uint8_t)id;
 		pkt[1] = (uint8_t)(id >> 8);
@@ -218,7 +222,7 @@ int main(int argc, char *argv[])
 	float dbfs       = -10.0f;
 	float freq       = 1000.0f;
 	int   rate       = 48000;
-	int   layout     = 0;
+	int   layout     = 1;          /* default: standard (UC-style); use -l block to override */
 	const char *infile = NULL;
 
 	int ai = 1;
