@@ -1,17 +1,16 @@
 /*
- * ff-play — Stage 5: drive the UCX II's outputs via iso OUT on EP 0x0e.
+ * ff-play — Stage 5: drive the UCX II's outputs.
  *
- * Generates a 1 kHz sine on a chosen output channel at a chosen level and
- * sends it as 32-bit float on iso OUT EP 0x0e (interface 0 alt 1). All
- * other channels are silenced.
+ * Two modes:
+ *   ff-play -t SECS [-c CH] [-d DBFS] [-f HZ]
+ *       generate a sine tone on a single channel
+ *   ff-play -i FILE [-d DBFS]
+ *       decode an audio file via gstreamer to float32 stereo @ 48 kHz and
+ *       play on channels 0+1 (Analog 1+2 main monitors)
  *
- * Per-microframe layout for OUT (hypothesis, mirroring IN):
- *   4-byte header (zero) + 20 channels x 6 samples x 4 bytes float32 LE
- *   = 484 bytes per microframe at 1x rate. The OUT EP advertises 588 max
- *   per microframe (vs IN's 564); the extra 24 bytes are most likely for
- *   occasional 7-sample microframes to keep sync.
- *
- * Default: -10 dBFS, 1 kHz, channel 0 (Analog 1), 5 seconds.
+ * Output is iso OUT on EP 0x0e (interface 0 alt 1), per-microframe layout:
+ *   4-byte header (zero)
+ *   ch0 sample 0..5  ch1 sample 0..5 ... ch19 sample 0..5     (block-interleaved)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -22,17 +21,18 @@
 #include "ff-usb.h"
 
 #include <math.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
-#include <signal.h>
-#include <stdatomic.h>
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
 #define IF_AUDIO        0
 #define AUDIO_ALT       1
@@ -40,59 +40,141 @@
 
 #define NUM_TRANSFERS    8
 #define PACKETS_PER_XFER 8
-#define MAX_PKT_BYTES    588
-
+/* Match the IN layout: 4-byte header + 20 channels × 6 samples × 4 bytes
+ * block-interleaved = 484 bytes per microframe. The IN max was 564 (=4 +
+ * 7*80) but at 48 kHz we observed 99.9% of packets are 484 (6 samples).
+ * OUT's higher max (588 vs 564) is probably for occasional 7-sample
+ * microframes the host may need to send. */
 #define OUT_CHANNELS     20
 #define HDR_BYTES        4
 #define BYTES_PER_FRAME  (OUT_CHANNELS * 4)
-#define DEFAULT_FRAMES_PER_PACKET 6      /* 4 + 6*80 = 484 bytes */
-#define DEFAULT_PKT_BYTES (HDR_BYTES + DEFAULT_FRAMES_PER_PACKET * BYTES_PER_FRAME)
+#define FRAMES_PER_PACKET 6
+#define PKT_BYTES        (HDR_BYTES + FRAMES_PER_PACKET * BYTES_PER_FRAME)
 
 static volatile sig_atomic_t got_sig = 0;
 static void on_sig(int sig) { (void)sig; got_sig = 1; }
 
-struct play_state {
-	int   channel;        /* which output channel gets the tone */
+/* ---- audio source: tone generator OR pre-decoded music buffer ---- */
+
+struct source {
+	int   tone_mode;        /* 1 = generate tone, 0 = playback music */
+	/* tone */
+	int   channel;
 	float freq_hz;
-	float amp;            /* linear, e.g. 10^(-10/20) */
+	double phase;
+	/* music: stereo, float32, 48 kHz */
+	float *music;
+	size_t music_frames;
+	size_t music_cursor;
+	/* shared */
+	float amp;
 	float sample_rate;
-	double phase;         /* radians, accumulates across microframes */
-	atomic_long packets_sent;
-	atomic_long packets_error;
-	atomic_int  running;
+	/* Per-microframe counter (RME UC-style: starts at 0x16, increments by
+	 * the number of sample frames in each microframe sent). */
+	uint32_t unk_id;
 };
 
-static struct play_state ps;
+static struct source src;
 
-/* Fill one iso OUT transfer's buffer with audio for PACKETS_PER_XFER
- * consecutive microframes, advancing the sine phase as we go.
- *
- * Per-microframe layout (block-interleaved, confirmed empirically from
- * the IN stream):
- *   4-byte header
- *   ch0 sample 0  ch0 sample 1  ch0 sample 2  ch0 sample 3  ch0 sample 4  ch0 sample 5
- *   ch1 sample 0  ...                                                     ch1 sample 5
- *   ...
- *   ch19 sample 0 ...                                                     ch19 sample 5
- */
+static atomic_long packets_sent;
+static atomic_long packets_error;
+static atomic_int  running;
+
+/* Decode a file with gstreamer to float32 stereo @ 48 kHz into a
+ * dynamically grown buffer. Returns number of stereo frames. */
+static size_t
+load_music(const char *path, float **out_buf)
+{
+	char cmd[2048];
+	/* Use single-quote escaping by replacing ' with '\'' inside the path. */
+	char esc[1024]; size_t e = 0;
+	for (size_t i = 0; path[i] && e + 4 < sizeof esc; i++) {
+		if (path[i] == '\'') { esc[e++]='\''; esc[e++]='\\'; esc[e++]='\''; esc[e++]='\''; }
+		else esc[e++] = path[i];
+	}
+	esc[e] = 0;
+	snprintf(cmd, sizeof cmd,
+		"gst-launch-1.0 -q "
+		"filesrc location='%s' "
+		"! decodebin "
+		"! audioconvert "
+		"! audioresample "
+		"! 'audio/x-raw,format=F32LE,channels=2,rate=48000' "
+		"! fdsink fd=1 2>/dev/null",
+		esc);
+
+	fprintf(stderr, "decoding via gstreamer: %s\n", path);
+	FILE *p = popen(cmd, "r");
+	if (!p) { perror("popen gstreamer"); return 0; }
+
+	size_t cap = 48000 * 2 * 30;          /* 30 s of stereo float32 to start */
+	size_t n = 0;
+	float *buf = malloc(cap * sizeof(float));
+	if (!buf) { pclose(p); return 0; }
+	while (1) {
+		if (n == cap) {
+			cap *= 2;
+			float *nb = realloc(buf, cap * sizeof(float));
+			if (!nb) { free(buf); pclose(p); return 0; }
+			buf = nb;
+		}
+		size_t got = fread(buf + n, sizeof(float), cap - n, p);
+		if (got == 0) break;
+		n += got;
+	}
+	int rc = pclose(p);
+	if (rc != 0) fprintf(stderr, "warning: gst-launch-1.0 exited %d\n", rc);
+
+	size_t frames = n / 2;       /* stereo */
+	fprintf(stderr, "loaded %zu stereo frames (%.2f s of audio)\n",
+	        frames, frames / 48000.0);
+	*out_buf = buf;
+	return frames;
+}
+
+/* Fill one iso OUT transfer's buffer. */
 static void
 fill_transfer(unsigned char *buf)
 {
-	float dphase = 2.0f * (float)M_PI * ps.freq_hz / ps.sample_rate;
+	float dphase = 2.0f * (float)M_PI * src.freq_hz / src.sample_rate;
 
 	for (int p = 0; p < PACKETS_PER_XFER; p++) {
-		unsigned char *pkt = buf + p * DEFAULT_PKT_BYTES;
-		pkt[0] = pkt[1] = pkt[2] = pkt[3] = 0;
+		unsigned char *pkt = buf + p * PKT_BYTES;
+		/* Header = 4-byte counter LE32, incrementing by frames_per_packet.
+		 * RME UC convention; UCX II may treat it the same way. */
+		uint32_t id = src.unk_id;
+		pkt[0] = (uint8_t)id;
+		pkt[1] = (uint8_t)(id >> 8);
+		pkt[2] = (uint8_t)(id >> 16);
+		pkt[3] = (uint8_t)(id >> 24);
+		src.unk_id += FRAMES_PER_PACKET;
 		float *audio = (float *)(pkt + HDR_BYTES);
-		memset(audio, 0, DEFAULT_FRAMES_PER_PACKET * BYTES_PER_FRAME);
-		/* Block layout: 6 contiguous samples per channel. Write sine into
-		 * the selected channel's 6-sample block; other channels stay zero. */
-		float *ch_block = audio + ps.channel * DEFAULT_FRAMES_PER_PACKET;
-		for (int s = 0; s < DEFAULT_FRAMES_PER_PACKET; s++) {
-			ch_block[s] = ps.amp * sinf((float)ps.phase);
-			ps.phase += dphase;
-			if (ps.phase > 2.0 * M_PI)
-				ps.phase -= 2.0 * M_PI;
+		memset(audio, 0, FRAMES_PER_PACKET * BYTES_PER_FRAME);
+
+		if (src.tone_mode) {
+			/* Sine on a single channel (block-interleaved layout). */
+			float *cb = audio + src.channel * FRAMES_PER_PACKET;
+			for (int s = 0; s < FRAMES_PER_PACKET; s++) {
+				cb[s] = src.amp * sinf((float)src.phase);
+				src.phase += dphase;
+				if (src.phase > 2.0 * M_PI) src.phase -= 2.0 * M_PI;
+			}
+		} else {
+			/* Music: drop L→ch0, R→ch1 (Analog 1+2 main monitors). */
+			float *ch0 = audio + 0 * FRAMES_PER_PACKET;
+			float *ch1 = audio + 1 * FRAMES_PER_PACKET;
+			for (int s = 0; s < FRAMES_PER_PACKET; s++) {
+				if (src.music_cursor < src.music_frames) {
+					ch0[s] = src.amp * src.music[src.music_cursor * 2 + 0];
+					ch1[s] = src.amp * src.music[src.music_cursor * 2 + 1];
+					src.music_cursor++;
+				} else {
+					/* End of file — drain remaining packets with silence,
+					 * then signal stop. */
+					if (atomic_load(&running))
+						atomic_store(&running, 0);
+				}
+			}
 		}
 	}
 }
@@ -101,19 +183,26 @@ static void
 out_cb(struct libusb_transfer *t)
 {
 	for (int p = 0; p < t->num_iso_packets; p++) {
-		struct libusb_iso_packet_descriptor *pd = &t->iso_packet_desc[p];
-		if (pd->status != LIBUSB_TRANSFER_COMPLETED)
-			atomic_fetch_add(&ps.packets_error, 1);
-		atomic_fetch_add(&ps.packets_sent, 1);
+		if (t->iso_packet_desc[p].status != LIBUSB_TRANSFER_COMPLETED)
+			atomic_fetch_add(&packets_error, 1);
+		atomic_fetch_add(&packets_sent, 1);
 	}
-	if (atomic_load(&ps.running)) {
+	if (atomic_load(&running)) {
 		fill_transfer(t->buffer);
-		int rc = libusb_submit_transfer(t);
-		if (rc != 0) {
-			fprintf(stderr, "resubmit: %s\n", ff_err(rc));
-			atomic_store(&ps.running, 0);
-		}
+		libusb_submit_transfer(t);
 	}
+}
+
+static void
+usage(void)
+{
+	fputs("usage: ff-play [options]\n"
+	      "  -i FILE     decode FILE via gstreamer and play on ch 0+1 (stereo)\n"
+	      "  -d DBFS     attenuation in dBFS (default -10)\n"
+	      "  -c CH       channel for tone mode (default 0 = Analog 1)\n"
+	      "  -f HZ       tone frequency (default 1000)\n"
+	      "  -t SECS     duration for tone mode (default 5; ignored with -i)\n",
+	      stderr);
 }
 
 int main(int argc, char *argv[])
@@ -122,63 +211,116 @@ int main(int argc, char *argv[])
 	int   channel    = 0;
 	float dbfs       = -10.0f;
 	float freq       = 1000.0f;
+	const char *infile = NULL;
 
 	int ai = 1;
 	while (ai < argc) {
-		if (!strcmp(argv[ai], "-c") && ai + 1 < argc) { channel = atoi(argv[++ai]); }
-		else if (!strcmp(argv[ai], "-d") && ai + 1 < argc) { dbfs = atof(argv[++ai]); }
-		else if (!strcmp(argv[ai], "-f") && ai + 1 < argc) { freq = atof(argv[++ai]); }
-		else if (!strcmp(argv[ai], "-t") && ai + 1 < argc) { secs = atoi(argv[++ai]); }
-		else if (!strcmp(argv[ai], "-h")) {
-			fputs("usage: ff-play [-c CH] [-d DBFS] [-f HZ] [-t SECS]\n"
-			      "  -c CH    channel index 0..19 (default 0 = Analog 1)\n"
-			      "  -d DBFS  level in dBFS (default -10)\n"
-			      "  -f HZ    sine frequency (default 1000)\n"
-			      "  -t SECS  duration (default 5)\n",
-			      stderr);
-			return 0;
-		}
+		if      (!strcmp(argv[ai], "-i") && ai + 1 < argc) infile = argv[++ai];
+		else if (!strcmp(argv[ai], "-c") && ai + 1 < argc) channel = atoi(argv[++ai]);
+		else if (!strcmp(argv[ai], "-d") && ai + 1 < argc) dbfs    = atof(argv[++ai]);
+		else if (!strcmp(argv[ai], "-f") && ai + 1 < argc) freq    = atof(argv[++ai]);
+		else if (!strcmp(argv[ai], "-t") && ai + 1 < argc) secs    = atoi(argv[++ai]);
+		else if (!strcmp(argv[ai], "-h")) { usage(); return 0; }
 		ai++;
 	}
 	if (channel < 0 || channel >= OUT_CHANNELS) {
-		fprintf(stderr, "channel out of range: %d\n", channel);
+		fprintf(stderr, "channel %d out of range 0..%d\n", channel, OUT_CHANNELS - 1);
 		return 1;
 	}
 
-	ps.channel    = channel;
-	ps.freq_hz    = freq;
-	ps.amp        = powf(10.0f, dbfs / 20.0f);
-	ps.sample_rate = 48000.0f;
-	ps.phase      = 0.0;
-	atomic_init(&ps.packets_sent, 0);
-	atomic_init(&ps.packets_error, 0);
-	atomic_init(&ps.running, 1);
+	src.tone_mode    = (infile == NULL);
+	src.channel      = channel;
+	src.freq_hz      = freq;
+	src.amp          = powf(10.0f, dbfs / 20.0f);
+	src.sample_rate  = 48000.0f;
+	src.phase        = 0.0;
+	src.unk_id       = 0x16;       /* RME UC convention; matches agfline's reverse-engineered value. */
 
-	static const char *channel_names[OUT_CHANNELS] = {
-		"Analog 1","Analog 2","Analog 3","Analog 4","Analog 5","Analog 6",
-		"Phones 7","Phones 8","SPDIF L","SPDIF R","AES L","AES R",
-		"ADAT 1","ADAT 2","ADAT 3","ADAT 4","ADAT 5","ADAT 6","ADAT 7","ADAT 8",
-	};
+	if (infile) {
+		src.music_frames = load_music(infile, &src.music);
+		if (src.music_frames == 0) {
+			fprintf(stderr, "failed to decode %s\n", infile);
+			return 1;
+		}
+		secs = (int)(src.music_frames / 48000) + 2;
+	}
+
+	atomic_init(&packets_sent, 0);
+	atomic_init(&packets_error, 0);
+	atomic_init(&running, 1);
 
 	struct ff_dev d;
-	if (ff_open(&d) != 0)
-		return 1;
+	if (ff_open(&d) != 0) return 1;
 	fprintf(stderr, "device: %s\n", d.product);
-	fprintf(stderr, "playing %.1f Hz sine at %.1f dBFS on ch %d (%s) for %d s\n",
-	        freq, dbfs, channel, channel_names[channel], secs);
-	fprintf(stderr, "press Ctrl-C to stop early\n");
+	if (src.tone_mode)
+		fprintf(stderr, "tone: %.1f Hz at %.1f dBFS on ch %d for %d s\n",
+		        freq, dbfs, channel, secs);
+	else
+		fprintf(stderr, "music: %s at %.1f dBFS on ch 0+1 (Analog 1+2)\n",
+		        infile, dbfs);
 
 	int rc = libusb_claim_interface(d.handle, IF_AUDIO);
-	if (rc != 0) {
-		fprintf(stderr, "claim_interface: %s\n", ff_err(rc));
-		ff_close(&d); return 1;
-	}
+	if (rc != 0) { fprintf(stderr, "claim: %s\n", ff_err(rc)); return 1; }
 	rc = libusb_set_interface_alt_setting(d.handle, IF_AUDIO, AUDIO_ALT);
-	if (rc != 0) {
-		fprintf(stderr, "set_alt: %s\n", ff_err(rc));
-		libusb_release_interface(d.handle, IF_AUDIO);
-		ff_close(&d); return 1;
+	if (rc != 0) { fprintf(stderr, "set_alt: %s\n", ff_err(rc)); return 1; }
+
+	/* Init sequence ported from agfline's reverse-engineered UC driver.
+	 * UCX II responds to the same vendor control transfers (confirmed:
+	 * bRequest 0x1c returns firmware version, 0x10 returns rate setting,
+	 * etc.) so the init flow should also work.
+	 *
+	 * Sequence:
+	 *  1. hwInitHardware — 36 channel-enable transfers + SPDIF + global enable
+	 *  2. hwSetSampleRate(48000) — two transfers with computed wValue/wIndex
+	 *  3. hwMuteChannels(unmute) — open the playback path
+	 *
+	 * Each transfer is fire-and-forget; we print error counts and
+	 * read back the rate setting at the end to verify. */
+	fprintf(stderr, "sending init sequence (UC-style)...\n");
+	int init_ok = 0, init_fail = 0;
+	int rc2;
+	#define CT(rt, req, val, idx) do { \
+		rc2 = libusb_control_transfer(d.handle, (rt), (req), (val), (idx), NULL, 0, 500); \
+		if (rc2 >= 0) init_ok++; else { init_fail++; \
+			fprintf(stderr, "  ctrl(0x%02x,0x%02x,0x%04x,0x%04x) = %s\n", \
+				(rt), (req), (val), (idx), ff_err(rc2)); } \
+	} while (0)
+	/* hwInitHardware: loop i=0..0x11, two transfers each (channel + channel+0x20) */
+	for (int i = 0; i < 0x12; i++) {
+		CT(0x40, 0x16, 0x0001, i);
+		CT(0x40, 0x16, 0x0001, i + 0x20);
 	}
+	CT(0x40, 0x10, 0x0800, 0xb800);   /* SPDIF init */
+	CT(0x40, 0x20, 0x0001, 0x0000);   /* global enable */
+
+	/* hwSetSampleRate(48000) per UC formula. xRate(48000)=48000 (passthrough).
+	 * 48000 ∈ "else" branch → flag=0x2, p2_wValue=0x20.
+	 * productId 0x3f82 → p2_wIndex=0x30.
+	 * p1_wIwV = 0x5f5e10000000 / 48000 (integer division). */
+	uint64_t p1 = 0x5f5e10000000ULL / 48000ULL;
+	uint16_t flag = 0x2;
+	uint16_t p2_wValue = 0x20;
+	uint16_t p2_wIndex = 0x30;
+	uint16_t sr_wValue = (uint16_t)((p1 & 0xffffffff) >> 16);
+	uint16_t sr_wIndex = (uint16_t)((p1 & 0xff00) | flag);
+	fprintf(stderr, "set sample rate 48000 -> p1=0x%08llx wValue=0x%04x wIndex=0x%04x\n",
+	        (unsigned long long)p1, sr_wValue, sr_wIndex);
+	CT(0x40, 0x1b, sr_wValue, sr_wIndex);
+	CT(0x40, 0x10, p2_wValue, p2_wIndex);
+
+	/* hwMuteChannels(unmute=1) per UC formula:
+	 *   value=0x3ffff → wValue=0xf, wIndex=value*4=0xfffc, bRequest=0x14 */
+	CT(0x40, 0x14, 0x000f, 0xfffc);
+
+	fprintf(stderr, "init: %d ok, %d failed\n", init_ok, init_fail);
+
+	/* Read back the rate to confirm something stuck. */
+	unsigned char rb[4] = {0};
+	int gr = libusb_control_transfer(d.handle, 0xc0, 0x10, 0x0000, 0x0000, rb, 4, 500);
+	if (gr >= 0)
+		fprintf(stderr, "post-init rate readback: %02x %02x %02x %02x\n",
+		        rb[0], rb[1], rb[2], rb[3]);
+	#undef CT
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
@@ -186,25 +328,25 @@ int main(int argc, char *argv[])
 	struct libusb_transfer *transfers[NUM_TRANSFERS] = {0};
 	for (int i = 0; i < NUM_TRANSFERS; i++) {
 		transfers[i] = libusb_alloc_transfer(PACKETS_PER_XFER);
-		unsigned char *buf = malloc(PACKETS_PER_XFER * DEFAULT_PKT_BYTES);
+		unsigned char *buf = malloc(PACKETS_PER_XFER * PKT_BYTES);
 		if (!buf) { perror("malloc"); return 1; }
 		fill_transfer(buf);
 		libusb_fill_iso_transfer(transfers[i], d.handle, EP_AUDIO_OUT,
-		                         buf, PACKETS_PER_XFER * DEFAULT_PKT_BYTES,
+		                         buf, PACKETS_PER_XFER * PKT_BYTES,
 		                         PACKETS_PER_XFER, out_cb, NULL, 1000);
 		for (int p = 0; p < PACKETS_PER_XFER; p++)
-			transfers[i]->iso_packet_desc[p].length = DEFAULT_PKT_BYTES;
+			transfers[i]->iso_packet_desc[p].length = PKT_BYTES;
 		rc = libusb_submit_transfer(transfers[i]);
 		if (rc != 0) {
 			fprintf(stderr, "submit_transfer[%d]: %s\n", i, ff_err(rc));
-			atomic_store(&ps.running, 0);
+			atomic_store(&running, 0);
 			break;
 		}
 	}
 
 	struct timespec start;
 	clock_gettime(CLOCK_MONOTONIC, &start);
-	while (atomic_load(&ps.running) && !got_sig) {
+	while (atomic_load(&running) && !got_sig) {
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		double elapsed = (now.tv_sec - start.tv_sec) +
@@ -214,7 +356,7 @@ int main(int argc, char *argv[])
 		libusb_handle_events_timeout_completed(d.ctx, &tv, NULL);
 	}
 
-	atomic_store(&ps.running, 0);
+	atomic_store(&running, 0);
 	fprintf(stderr, "stopping, draining...\n");
 	for (int i = 0; i < NUM_TRANSFERS; i++)
 		if (transfers[i]) libusb_cancel_transfer(transfers[i]);
@@ -233,13 +375,14 @@ int main(int argc, char *argv[])
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	double elapsed = (now.tv_sec - start.tv_sec) +
 	                 (now.tv_nsec - start.tv_nsec) / 1e9;
-	long sent = atomic_load(&ps.packets_sent);
-	long errs = atomic_load(&ps.packets_error);
-	fprintf(stderr, "%.3f s, %ld packets sent (%.0f Hz), %ld errors\n",
+	long sent = atomic_load(&packets_sent);
+	long errs = atomic_load(&packets_error);
+	fprintf(stderr, "%.3f s wall, %ld packets sent (%.0f Hz), %ld errors\n",
 	        elapsed, sent, sent / elapsed, errs);
 
 	libusb_set_interface_alt_setting(d.handle, IF_AUDIO, 0);
 	libusb_release_interface(d.handle, IF_AUDIO);
+	if (src.music) free(src.music);
 	ff_close(&d);
 	return 0;
 }
