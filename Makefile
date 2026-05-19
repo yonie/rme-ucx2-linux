@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 PKG       := libusb-1.0
+PW_PKG    := libpipewire-0.3
 CFLAGS    ?= -O2 -g
 CFLAGS    += -Wall -Wextra -Wshadow -std=c11 -Itools/common $(shell pkg-config --cflags $(PKG))
 LDLIBS    += $(shell pkg-config --libs $(PKG))
+PW_CFLAGS := $(shell pkg-config --cflags $(PW_PKG))
+PW_LIBS   := $(shell pkg-config --libs $(PW_PKG))
 
 COMMON_SRC := tools/common/ff-usb.c tools/common/ff-channels.c
 COMMON_OBJ := $(COMMON_SRC:.c=.o)
@@ -27,7 +30,10 @@ FF_DUPLEX_OBJ := tools/ff-duplex/main.o $(COMMON_OBJ)
 FF_METERS     := tools/ff-meters/ff-meters
 FF_METERS_OBJ := tools/ff-meters/main.o $(COMMON_OBJ)
 
-BINS := $(FF_INFO) $(FF_CTL) $(FF_CAPTURE) $(FF_PLAY) $(FF_DUPLEX) $(FF_METERS)
+FF_PW         := tools/ff-pw/ff-pw
+FF_PW_OBJ     := tools/ff-pw/main.o $(COMMON_OBJ)
+
+BINS := $(FF_INFO) $(FF_CTL) $(FF_CAPTURE) $(FF_PLAY) $(FF_DUPLEX) $(FF_METERS) $(FF_PW)
 
 .PHONY: all clean check-deps run-info
 
@@ -56,6 +62,12 @@ $(FF_DUPLEX): $(FF_DUPLEX_OBJ)
 
 $(FF_METERS): $(FF_METERS_OBJ)
 	$(CC) $^ -o $@ $(LDLIBS) -lm
+
+tools/ff-pw/main.o: tools/ff-pw/main.c tools/common/ff-usb.h
+	$(CC) $(CFLAGS) $(PW_CFLAGS) -c $< -o $@
+
+$(FF_PW): $(FF_PW_OBJ)
+	$(CC) $^ -o $@ $(LDLIBS) $(PW_LIBS) -lm -lpthread
 
 %.o: %.c tools/common/ff-usb.h
 	$(CC) $(CFLAGS) -c $< -o $@
